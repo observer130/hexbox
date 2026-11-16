@@ -570,7 +570,7 @@ test('底线：真实刷新后**认得出但该英雄表里查不到** → 那�
 /* 「可比指纹」的跳过保护（两个入口共用；以前只靠读代码保证）               */
 /* ------------------------------------------------------------------ */
 
-test('augmentWatchFingerprints：未识别过 / 面板未认定 / 卡片数不符 → **空数组**（跳过该帧）', () => {
+test('augmentWatchFingerprints：未识别过 / 面板未认定 → **空数组**（跳过该帧）；卡片数抖动仍算', () => {
   const bmp = makeCardBmp('a');
   const frozen: Rect[] = [CARD, { ...CARD, x: 0.45 }, { ...CARD, x: 0.7 }];
   const cards3 = frozen.map((rect) => ({ rect }));
@@ -580,11 +580,12 @@ test('augmentWatchFingerprints：未识别过 / 面板未认定 / 卡片数不�
   // ② 本帧没认定面板（正在关闭/被挡住）→ 按旧矩形取样会拿到别的画面 = 假刷新
   assert.deepEqual(augmentWatchFingerprints(bmp, frozen, { found: false, cards: [] }), []);
   assert.deepEqual(augmentWatchFingerprints(bmp, frozen, { found: false, cards: cards3 }), []);
-  // ③ 卡片数抖动（本帧只重建出 2 张）→ 索引会错位，整帧跳过
-  assert.deepEqual(
-    augmentWatchFingerprints(bmp, frozen, { found: true, cards: cards3.slice(0, 2) }),
-    [],
-  );
+  // ③ 卡片数抖动（翻牌动画里本帧只重建出 2 张）→ **仍然算指纹**（2026-11-16 真机）：
+  //    取样用的是冻结矩形，与"本帧检出几张卡"无关；整帧跳过恰好把最该观察的
+  //    动画窗口丢掉了 —— 连续两次刷新时第二次会整块漏检（用户报的"更新慢/没标签"）。
+  const duringFlip = augmentWatchFingerprints(bmp, frozen, { found: true, cards: cards3.slice(0, 2) });
+  assert.equal(duringFlip.length, 3);
+  assert.ok(duringFlip.every((x) => x !== null));
   // ④ 三个条件都满足 → 按**冻结矩形**逐卡算指纹（与主进程基线同一组矩形）
   const ok = augmentWatchFingerprints(bmp, frozen, { found: true, cards: cards3 });
   assert.equal(ok.length, 3);

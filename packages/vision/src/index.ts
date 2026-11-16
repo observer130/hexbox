@@ -6,6 +6,8 @@ export * from './png.ts';
 export * from './templates.ts';
 export * from './win-geometry.ts';
 export * from './ocr.ts';
+// 选人卡名字带的**多候选**识别（名字带裁不准时的兜底；判据与 ocr.ts 同一套）
+export * from './champ-name.ts';
 export * from './card-overlay.ts';
 export * from './confirmed.ts';
 export * from './label-memory.ts';

@@ -9,7 +9,34 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { decideRerollRetry, shouldAdoptReportedBaseline } from './augment-reroll-retry.ts';
+/* ------------------------------------------------------------------ */
+/* 重试额度的归还（2026-11-16 真机：同一块面板里第二轮刷新）              */
+/* ------------------------------------------------------------------ */
+
+test('releaseRerollRetryBudget：刷新的卡重新有了内容 → 归还额度（第二轮能再重试一次）', () => {
+  // 卡 2 在第一轮用过一次重试额度；这一轮它认出来了 → 额度必须还回去，
+  // 否则第二轮再刷新时它第一次查不到强度就会被直接判 drop（标签消失）。
+  assert.deepEqual(releaseRerollRetryBudget([2], [2]), []);
+  assert.deepEqual(releaseRerollRetryBudget([0, 2], [2]), [0]);
+});
+
+test('releaseRerollRetryBudget：没落地的卡（认不出/排队重试中）**不归还**（底线不变）', () => {
+  assert.deepEqual(releaseRerollRetryBudget([1], []), [1]);
+  assert.deepEqual(releaseRerollRetryBudget([1], [0, 2]), [1]);
+});
+
+test('releaseRerollRetryBudget：坏数据忽略、重复不放大、结果稳定排序', () => {
+  assert.deepEqual(releaseRerollRetryBudget([2, 0, 2, -1, 1.5], [0, 0, -3]), [2]);
+  assert.deepEqual(releaseRerollRetryBudget([], [1]), []);
+  assert.deepEqual(releaseRerollRetryBudget(null, [1]), []);
+  assert.deepEqual(releaseRerollRetryBudget([3, 1, 2], null), [1, 2, 3]);
+});
+
+import {
+  decideRerollRetry,
+  releaseRerollRetryBudget,
+  shouldAdoptReportedBaseline,
+} from './augment-reroll-retry.ts';
 import {
   fingerprintDistance,
   mergeRefreshedCards,

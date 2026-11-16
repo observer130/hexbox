@@ -245,11 +245,17 @@ export function augmentWatchFingerprints(
   panelPresent = false,
 ): readonly (AugmentCardFingerprint | null)[] {
   if (!frozenRects || frozenRects.length === 0) return [];
-  if (!detection.found) {
-    if (!panelPresent) return [];
-    return frozenRects.map((r) => augmentCardFingerprint(bmp, r));
-  }
-  if (detection.cards.length !== frozenRects.length) return [];
+  // ⚠️ **不再要求"本帧重建出的卡片数与冻结矩形数一致"**（2026-11-16 真机 bug）：
+  //    取样用的是**冻结矩形**，与"本帧检出几张卡"本来没有关系 —— 那个条件当初只是
+  //    "还是同一块面板吗"的替身，可它恰好把**最该观察的那个窗口**整帧丢掉了：
+  //    翻牌动画里某张卡暂时重建不出来（卡片数 3→2）时，主进程一直拿不到可比指纹，
+  //    重随检测"瞎"到动画结束之后再花一两个采样周期才醒 —— 用户看到的就是
+  //    "卡片刷新后标签更新慢"，连续两次刷新时第二次还会整块漏掉。
+  //
+  //    现在的口径：**卡片判据认得面板（`found`）或面板信号仍在（`panelPresent`）
+  //    就按冻结矩形取样**。面板真的换了（关闭 / 换手）由关边沿与
+  //    `resetRerollWatch()` 负责，不靠这里的卡数做替身判据。
+  if (!detection.found && !panelPresent) return [];
   return frozenRects.map((r) => augmentCardFingerprint(bmp, r));
 }
 

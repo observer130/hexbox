@@ -37,6 +37,7 @@ import {
   extractGrayRaw,
   extractNameStrip,
   matchNameCareful,
+  readChampChampionName,
   type Bitmap,
   type NameFingerprint,
   type Rect,
@@ -196,14 +197,34 @@ if (wantOcr) {
   }
 }
 
-/** 与 `apps/overlay/src/main/vision-loop.ts` 第一阶段**同一段**取名字区 + 匹配。 */
-function ocrOne(bmp: Bitmap, rect: Rect): string {
-  const stripRect = {
-    x: rect.x + (rect.w * (1 - NAME_STRIP.width)) / 2,
-    y: rect.y + (rect.h * NAME_STRIP.yCenter - (rect.h * NAME_STRIP.height) / 2),
-    w: rect.w * NAME_STRIP.width,
-    h: rect.h * NAME_STRIP.height,
+/**
+ * 窗口归一化矩形 → 整幅位图坐标。
+ *
+ * ⚠️ `detectChampSelectCards` 返回的是**窗口归一化**矩形；显示器快照
+ * （`debug/real/verify1.png` / `shot1.png`，region=DESKTOP）必须先经它映射，
+ * 否则等于拿窗口矩形直接去整幅快照上裁 —— 名字带整体错位（`傲之追猎者`
+ * 就是这么在旧脚本上丢掉的；线上 `finishCards` 现在也把 `region` 传进同一个纯函数）。
+ */
+function toCaptureRect(r: Rect, region: Rect): Rect {
+  return {
+    x: region.x + r.x * region.w,
+    y: region.y + r.y * region.h,
+    w: r.w * region.w,
+    h: r.h * region.h,
   };
+}
+
+/** 旧链路（单裁剪，只修了 region 映射）—— 用来复核基线是否恢复。 */
+function ocrOne(bmp: Bitmap, rect: Rect, region: Rect): string {
+  const stripRect = toCaptureRect(
+    {
+      x: rect.x + (rect.w * (1 - NAME_STRIP.width)) / 2,
+      y: rect.y + (rect.h * NAME_STRIP.yCenter - (rect.h * NAME_STRIP.height) / 2),
+      w: rect.w * NAME_STRIP.width,
+      h: rect.h * NAME_STRIP.height,
+    },
+    region,
+  );
   const raw = extractGrayRaw(bmp, stripRect);
   if (!raw) return '取样越界';
   const strip = extractNameStrip(raw.gray, raw.width, raw.height);
@@ -211,11 +232,20 @@ function ocrOne(bmp: Bitmap, rect: Rect): string {
   return `${m?.name ?? '(未识别)'}(得分${(m?.score ?? 0).toFixed(2)}/分差${(m?.margin ?? 0).toFixed(2)})`;
 }
 
+/** 线上新链路（多候选；与 `vision-loop` 的 `finishCards` 同一个函数）。 */
+function ocrMulti(bmp: Bitmap, rect: Rect, region: Rect): string {
+  const read = readChampChampionName(bmp, rect, library, { region });
+  return read
+    ? `${read.name}(得分${read.score.toFixed(2)}/分差${read.margin.toFixed(2)}@${read.candidate})`
+    : '(未识别)';
+}
+
 let positives = 0;
 let positiveHit = 0;
 let negatives = 0;
 let negativeWrong = 0;
 let ocrHit = 0;
+let multiHit = 0;
 let ocrTotal = 0;
 
 console.log('kind\tfile\t几何检出\t旧 detectCards\t真值偏差(DIP)');
@@ -271,13 +301,18 @@ for (const c of cases) {
 
   if (wantOcr && library.length > 0) {
     geo.cards.forEach((rect, i) => {
-      const got = ocrOne(bmp, rect);
+      const got = ocrOne(bmp, rect, c.region);
+      const multi = ocrMulti(bmp, rect, c.region);
       const expect = c.names?.[i];
       if (expect) {
         ocrTotal++;
         if (got.startsWith(expect)) ocrHit++;
+        if (multi.startsWith(expect)) multiHit++;
       }
-      console.log(`    card${i} OCR=${got}${expect ? `  目视=${expect}  ${got.startsWith(expect) ? '一致 ✓' : '**不一致**'}` : ''}`);
+      console.log(
+        `    card${i} 旧=${got}  多候选=${multi}` +
+          (expect ? `  目视=${expect}  ${multi.startsWith(expect) ? '一致 ✓' : '**不一致**'}` : ''),
+      );
     });
   }
 
@@ -292,7 +327,10 @@ for (const c of cases) {
 console.log('');
 console.log(
   `小结：正样本检出 ${positiveHit}/${positives}；阴性误检 ${negativeWrong}/${negatives}` +
-    (ocrTotal > 0 ? `；OCR 与目视一致 ${ocrHit}/${ocrTotal}` : ''),
+    (ocrTotal > 0
+      ? `；OCR 与目视一致 ${ocrHit}/${ocrTotal}（旧链路，已修 region 映射）` +
+        `；多候选 ${multiHit}/${ocrTotal}`
+      : ''),
 );
 console.log('（布局常数下的理论矩形，窗口归一化 → DIP @1600×900）');
 for (const n of [2, 3]) {

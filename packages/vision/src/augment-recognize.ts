@@ -461,6 +461,39 @@ export function describeRectShift(index: number, frozenRect: Rect, detected: Rec
   );
 }
 
+/**
+ * 本次（重）识别**该用哪个帧尺寸**做"截屏归一化 → 屏幕 DIP"的换算。
+ *
+ * ⚠️ 2026-11-16 真机 bug（"部分卡片连续刷新的情况下，第二轮出现的卡片不显示标签"）：
+ *    失败路径的识别报告（渲染端的 fail()、核心里的 fail('流未就绪')）**不带**
+ *    width/height。主进程画标签时要靠它把归一化矩形换成屏幕坐标，于是"这一帧
+ *    没有尺寸"被当成"算不出坐标" → screenLabels 为空 → **整批推送 active=false**，
+ *    三张卡的标签一起被清掉（哪怕另外两张刚画上去、内容一点没变）。
+ *    回放里这条路径每次单卡刷新都会踩到（"识别报告没带帧尺寸…本次不画"）。
+ *
+ * 语义：报告带了**有效**尺寸就更新记忆，否则沿用**上一次识别时**的尺寸 ——
+ * 面板存续期间窗口/显示器不会变，沿用上一次的尺寸是安全的；一次都没拿到过才
+ * 真的不画（null）。
+ */
+export function reportFrameSize(
+  report: { readonly width?: number; readonly height?: number },
+  lastKnown: { readonly width: number; readonly height: number } | null,
+): { readonly width: number; readonly height: number } | null {
+  const w = report.width;
+  const h = report.height;
+  if (
+    typeof w === 'number' &&
+    typeof h === 'number' &&
+    Number.isFinite(w) &&
+    Number.isFinite(h) &&
+    w > 0 &&
+    h > 0
+  ) {
+    return { width: w, height: h };
+  }
+  return lastKnown;
+}
+
 /** `Bitmap` → `RecognizePixels` 的简单实现（回放与测试用：从整帧上裁）。 */
 export function bitmapPixels(bmp: Bitmap): RecognizePixels {
   return {
