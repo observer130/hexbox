@@ -247,6 +247,7 @@ docs/                               设计文档
 | [docs/NEURAL-OCR.md](docs/NEURAL-OCR.md) | 局内海克斯名字神经网络 OCR（PP-OCRv5 + CTC 闭集） |
 | [docs/OVERLAY-STAGES.md](docs/OVERLAY-STAGES.md) | 覆盖层分阶段决策与调研 |
 | [docs/RELEASE-WINDOWS.md](docs/RELEASE-WINDOWS.md) | Windows 打包发布全部事实 |
+| [docs/RELEASE-PROCESS.md](docs/RELEASE-PROCESS.md) | 分支管理与发版流程（**发版必读**） |
 | [docs/RELEASE-NOTES-v0.4.0.md](docs/RELEASE-NOTES-v0.4.0.md) | 当前版本发布说明（升级/校验） |
 | [docs/SESSION-NOTES.md](docs/SESSION-NOTES.md) | 真机事故与修复记录 |
 | [docs/VERIFY-P1.md](docs/VERIFY-P1.md) | 真机验收清单 |
@@ -263,7 +264,8 @@ node --experimental-strip-types scripts/preview-augment-labels.mts
 ```
 
 开发约定、已踩过的坑、局内识别链路全貌与**环境变量表**在 [AGENTS.md](AGENTS.md)；
-打包与发布的全部事实在 [docs/RELEASE-WINDOWS.md](docs/RELEASE-WINDOWS.md)。
+分支模型与发版流程在 [docs/RELEASE-PROCESS.md](docs/RELEASE-PROCESS.md)；
+打包、更新与 Release 资产的全部事实在 [docs/RELEASE-WINDOWS.md](docs/RELEASE-WINDOWS.md)。
 
 ## 法律声明
 

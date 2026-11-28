@@ -46,7 +46,8 @@ apps/      web       data query site
                      replay/ (frame-store driven closed-loop replay)
 data/      generated + gitignored   scripts/  diagnostics + one-offs
 docs/      ROADMAP, OVERLAY-STAGES, build-slots, SCREENSHOT-DEV, AUGMENT-PANEL,
-           SESSION-REPLAY, RELEASE-WINDOWS, SESSION-NOTES, NEURAL-OCR, VERIFY-P1（真机验收清单）
+           SESSION-REPLAY, RELEASE-WINDOWS, RELEASE-PROCESS, SESSION-NOTES,
+           NEURAL-OCR, VERIFY-P1（真机验收清单）
 ```
 
 ## Setup / environment
@@ -212,6 +213,9 @@ node --experimental-strip-types scripts/replay-session.mts [debug/sessions/<dir>
 
 - Conventional messages (English or Chinese summaries); keep `pnpm test` and
   `pnpm typecheck` green before committing.
+- Release: branch model and the release checklist are in `docs/RELEASE-PROCESS.md`
+  (`dev` → `release/v<version>` → `main`, annotated `v<version>` tag, GitHub Release
+  from `docs/RELEASE-NOTES-v<version>.md`).
 - Never commit `node_modules/`, `dist/`, `data/`, `debug/` (real-machine screenshots and
   recordings), `.env*`, `*.log`, or local LCU tokens/paths.
 - Out of scope: memory injection, process hooking, packet inspection (ask the user);
