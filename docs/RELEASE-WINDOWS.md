@@ -30,8 +30,8 @@ pnpm --filter @hexbox/overlay package:dir     # 只出免安装目录（验证�
 > 但新功能等于没生效。构建机需要允许 `onnxruntime-node` 的 postinstall
 > （见 `pnpm-workspace.yaml` 的 `allowBuilds`）。
 >
-> ⚠️ 上表是 **0.1.0** 的本机实测；当前版本（`v0.4.0`）的产物名会变成
-> `hexbox-setup-0.4.0-x64.exe` 等，大小随依赖/代码变化 —— 以 `release/` 实际产物为准。
+> ⚠️ 上表是 **0.1.0** 的本机实测；当前版本（`v0.4.1`）的产物名会变成
+> `hexbox-setup-0.4.1-x64.exe` 等，大小随依赖/代码变化 —— 以 `release/` 实际产物为准。
 >
 > **0.4.0 本机实测（2026-11-15）**：`hexbox-setup-0.4.0-x64.exe` 115,058,831 B
 > （SHA256 `df10542303e9bd91065e9959eec8a5318555328bfc4bdde807c7494660bb5ba1`）、
@@ -704,32 +704,30 @@ GET https://api.github.com/repos/observer130/hexbox/releases/latest → 404     
 也没有增量更新（每次都整包 ~77 MB）。想升级到一键体验时再考虑 `electron-updater`，
 那时**要接受便携版无法自助更新**。
 
-### 发一版要做什么（发布清单）
+### 打包产物与 Release 资产
 
-1. 改版本号：**`apps/overlay/package.json` 的 `version`**（`app.getVersion()` 读的就是它）；
-2. 打包（记得设镜像，见 §八）：
-   `pnpm --filter @hexbox/overlay package:win`；
-3. 建 Release，**tag 必须是合法的语义化版本**（`v0.2.0` / `0.2.0` 都认；`nightly-2026` 这种会被判"不是版本号"）：
+**完整发版流程（分支模型、版本号、合并、tag、GitHub Release、发布说明格式）见
+[RELEASE-PROCESS.md](RELEASE-PROCESS.md)。** 本节只保留与打包产物有关的硬约束：
 
-   ```powershell
-   gh release create v0.4.0 `
-     release/hexbox-setup-0.4.0-x64.exe `
-     release/hexbox-portable-0.4.0-x64.exe `
-     --title "hexbox 0.4.0" --notes-file docs/RELEASE-NOTES-v0.4.0.md
-   ```
+```powershell
+$env:ELECTRON_MIRROR = 'https://npmmirror.com/mirrors/electron/'
+$env:ELECTRON_BUILDER_BINARIES_MIRROR = 'https://npmmirror.com/mirrors/electron-builder-binaries/'
+pnpm --filter @hexbox/overlay package:win
+Get-FileHash release\hexbox-setup-<version>-x64.exe -Algorithm SHA256
+Get-FileHash release\hexbox-portable-<version>-x64.exe -Algorithm SHA256
+```
 
-   > 发布说明的文件名是 **`docs/RELEASE-NOTES-v<版本>.md`**（早期文档里写成
-   > `docs/CHANGELOG-0.2.0.md`，那个文件从来不存在 —— 照抄会让
-   > `gh release create` 直接失败）。
-
-   * **必须**带 `hexbox-setup-<ver>-x64.exe`：更新流程只认它
-     （`^hexbox-setup-.*\.exe$`，优先 `-x64`）；只发便携版会被判成
-     "有新版本但没有安装包"并提示去发布页手动下载；
-   * `hexbox-setup-*.exe.blockmap`、便携版可发可不发（更新流程不读）；
-   * Release 不能是 **draft / prerelease** —— 我们查的是 `/releases/latest`，
-     GitHub 的语义是"最新的**非预发布**正式版"；
-   * GitHub 若给了资产的 `digest: sha256:…`（2025 起的发布会有），更新流程**会校验**；
-     没有就只校验字节数并把实测 sha256 打进日志（**没有签名可校验，如实说**）。
+* Release 的 tag 与标题是 `v<version>`（合法语义化版本，`nightly-2026` 这类会被判"不是版本号"）；
+* **必须**带 `hexbox-setup-<version>-x64.exe`：更新流程只认它
+  （`^hexbox-setup-.*\.exe$`，优先 `-x64`）；只发便携版会被判成
+  "有新版本但没有安装包"并提示去发布页手动下载；
+* 便携版 `hexbox-portable-<version>-x64.exe` 一起发；
+* `hexbox-setup-*.exe.blockmap` 可发可不发（更新流程不读）；
+* **不上传** `.sha256` 资产：哈希写进 Release 正文（发布说明模板见流程文档）；
+* Release 不能是 **draft / prerelease** —— 我们查的是 `/releases/latest`，
+  GitHub 的语义是"最新的**非预发布**正式版"；预发布加 `--prerelease` 时用户端不会收到；
+* GitHub 若给了资产的 `digest: sha256:…`（2025 起的发布会有），更新流程**会校验**；
+  没有就只校验字节数并把实测 sha256 打进日志（**没有签名可校验，如实说**）。
 
 ### 用户点「检查更新」之后发生什么
 

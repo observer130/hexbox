@@ -87,6 +87,8 @@ import {
   makeScreenGeometry,
   mergeRefreshedCards,
   panelGateEvidence,
+  releaseRerollRetryBudget,
+  reportFrameSize,
   rerolledCardIndices,
   toScreenTierLabels,
   withLogOffset,
@@ -898,6 +900,14 @@ export class AugmentController {
   /* ── 单卡刷新（reroll）监视 ── */
   private baselineFingerprints: readonly (AugmentCardFingerprint | null)[] | null = null;
   private lastFrameFingerprints: readonly (AugmentCardFingerprint | null)[] | null = null;
+  /**
+   * 最近一次**带了有效帧尺寸**的识别报告的 width/height（"截屏归一化 → 屏幕 DIP"换算用）。
+   *
+   * ⚠️ 失败路径的报告不带尺寸；不记忆就会把"这一帧没尺寸"当成"算不出坐标" →
+   *    一次失败的单卡刷新 → 整批推送 active=false → 三张卡标签一起消失
+   *    （2026-11-16 真机 bug，见 vision/augment-recognize.ts 的 reportFrameSize）。
+   */
+  private lastFrameSize: { readonly width: number; readonly height: number } | null = null;
   private watchingSinceMs = 0;
   private rerollCount = 0;
   /**
@@ -1337,6 +1347,7 @@ export class AugmentController {
     this.rowLockAtMs = 0;
     this.baselineFingerprints = null;
     this.lastFrameFingerprints = null;
+    this.lastFrameSize = null;
     this.watchingSinceMs = 0;
     this.retriedRerollCards.clear();
     this.pendingRerollRetry = [];
@@ -1859,6 +1870,9 @@ export class AugmentController {
     const cards: readonly RecognizedCard[] = rep.cards ?? [];
     // 旧渲染端不带 origin（回退成"开边沿整批"，行为与接线前一致）
     const origin: RecognizeOrigin = rep.origin ?? 'open';
+    // 帧尺寸：报告自带就更新，否则沿用上一次（失败报告不带，见字段注释）
+    const frameSize = reportFrameSize(rep, this.lastFrameSize);
+    if (frameSize) this.lastFrameSize = frameSize;
     if (origin === 'open') {
       // 整批识别的重试记账：这一次回来了（成功/失败都算），以及这一批认出了几张名字。
       this.openAttemptPending = false;
@@ -1906,6 +1920,20 @@ export class AugmentController {
       // ⚠️ **累加**而不是覆盖：两次重随在同一帧内先后被判定时，覆盖会让前一张卡的
       //    重试被丢掉 → 那张卡会一直挂着**旧字母**（"显示错数据"，绝不允许）。
       this.pendingRerollRetry = [...new Set([...this.pendingRerollRetry, ...plan.retry])];
+      // 这一次重认**已经落地**的卡（重新有了可画内容、且没在排队重试）→ 归还重试额度。
+      // 同一块面板里同一张卡可能被刷新多轮（录制 20261115-144032 就出现过两轮：
+      // 544.2s 只换卡 2、551.4s 三张全换）；额度不归还的话，第二轮那张卡第一次查不到
+      // 强度就会被直接判 drop → 标签当场消失（用户报的"第二轮出现的卡片不显示标签"）。
+      const resolvedCards = refreshed.filter(
+        (index) =>
+          !plan.retry.includes(index) &&
+          lookupAugmentTier(this.tierTable, this.currentCards[index]?.augmentId ?? null) !== null,
+      );
+      if (resolvedCards.length > 0) {
+        this.retriedRerollCards = new Set(
+          releaseRerollRetryBudget([...this.retriedRerollCards], resolvedCards),
+        );
+      }
       // 真机一眼可判的一行：卡几 → 重认成了什么
       const outcome = refreshed.map((index) => {
         if (plan.retry.includes(index)) {
@@ -2041,8 +2069,13 @@ export class AugmentController {
     }
 
     // 2) 换屏幕逻辑坐标（与 S2 同一套几何：截屏可能是显示器快照）
-    const width = rep.width ?? 0;
-    const height = rep.height ?? 0;
+    //
+    // ⚠️ 尺寸取"本次报告的，否则上一次有效识别的"（reportFrameSize）：失败路径的报告
+    //    不带 width/height，直接用 0 会让这一帧**整批**判成"算不出坐标" → 推
+    //    active=false → 三张卡标签一起消失（2026-11-16 真机 bug）。
+    const frameSize = reportFrameSize(rep, this.lastFrameSize);
+    const width = frameSize?.width ?? 0;
+    const height = frameSize?.height ?? 0;
     const geo = this.geo;
     let screenLabels: ScreenAugmentTierLabel[] = [];
     if (labels.length > 0 && width > 0 && height > 0 && geo) {

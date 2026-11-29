@@ -29,16 +29,13 @@ import {
   detectCards,
   detectChampSelectCards,
   detectTopBarCandidates,
-  extractGrayRaw,
-  extractNameStrip,
   findGameWindowRectCached,
   makeScreenGeometry,
-  matchNameCareful,
   probeTopLevelWindows,
+  scanChampChampionName,
   slotLabelFor,
   topBarSlotRects,
   windowRectToCapture,
-  NAME_STRIP,
   type Bitmap,
   type CaptureFormReading,
   type CaptureFormView,
@@ -427,6 +424,7 @@ export async function runVisionRound(
         return finishCards({
           cards: cards.chosen.result.cards,
           geo: cards.chosen.view.geo,
+          region: cards.chosen.view.region,
           source: 'geometry',
           trace: `形态=${cards.chosen.view.form}（顶栏没认出→改用卡片判据定形态）`,
         });
@@ -468,6 +466,14 @@ export async function runVisionRound(
     readonly cards: readonly Rect[];
     readonly geo: CaptureGeometry;
     readonly source: string;
+    /**
+     * 卡片矩形所在坐标系 → 截屏的映射（= 检出时用的 `region`）。
+     *
+     * ⚠️ 必须与 `geo` **同出一个形态**：卡片矩形是**窗口归一化**，窗口快照形态下
+     * 是恒等 0,0,1,1，显示器快照形态下要先映射回整幅位图才能裁像素
+     * （漏了这一步 = 拿窗口矩形去显示器快照上裁 → 名字带整体偏 50~130 DIP）。
+     */
+    readonly region: Rect;
     /** 形态说明（进诊断行：这一轮用了哪个形态、为什么）。 */
     readonly trace: string;
   }): { msg: VisionOverlayMsg; display: Electron.Display; stage: VisionStage } {
@@ -475,35 +481,24 @@ export async function runVisionRound(
     const labels: CardLabel[] = [];
     const nameLibrary = resolveDeps(deps.nameLibrary);
     const perCard: string[] = [];
-    for (const rect of input.cards) {
-      // 名字带 OCR
-      const stripRect = {
-        x: rect.x + (rect.w * (1 - NAME_STRIP.width)) / 2,
-        y: rect.y + (rect.h * NAME_STRIP.yCenter - (rect.h * NAME_STRIP.height) / 2),
-        w: rect.w * NAME_STRIP.width,
-        h: rect.h * NAME_STRIP.height,
-      };
-      const raw = extractGrayRaw(bmp, stripRect);
+    /** 命中来自哪个候选裁剪（诊断：真机"名字带裁不准"时据此复盘）。 */
+    const hitCandidates: string[] = [];
+    for (const [index, rect] of input.cards.entries()) {
+      // 名字带 OCR：**多候选**（纵向 ±1%/±2% 卡高、横向 0.78/0.72 + 按行墨迹自适应）。
+      // 判据仍是 matchNameCareful 的 0.4 / 0.015 —— 多试裁剪只增加证据，不放松阈值。
+      const scan = scanChampChampionName(bmp, rect, nameLibrary, { region: input.region });
       let championId = 0;
       let score = 0;
       let margin = 0;
-      /** 诊断：区分「取样失败」「无文字」「分数不够」三种拒绝原因。 */
+      /** 诊断：区分「取样失败」「无文字」「分数不够」三种拒绝原因（措辞与旧日志一致）。 */
       let why = '';
-      if (!raw) {
-        why = '取样越界';
+      if (scan.read) {
+        championId = scan.read.championId;
+        score = scan.read.score;
+        margin = scan.read.margin;
+        hitCandidates.push(`卡${index}:${scan.read.candidate}`);
       } else {
-        const strip = extractNameStrip(raw.gray, raw.width, raw.height);
-        const ink = strip.bits.reduce((s, v) => s + v, 0) / Math.max(1, strip.bits.length);
-        // ⚠️ 用带区分度的匹配：第二阶段/对局内会在美术图上误检出矩形，
-        // 只看最高分会给出 0.45~0.5 的假命中，于是把错误胜率画到屏幕中间。
-        const m = matchNameCareful(strip, nameLibrary);
-        if (m) {
-          championId = m.championId;
-          score = m.score;
-          margin = m.margin;
-        } else {
-          why = ink < 0.05 ? '无文字' : `分数不够(墨迹${(ink * 100).toFixed(0)}%)`;
-        }
+        why = scan.reason;
       }
       perCard.push(championId > 0 ? `${score.toFixed(2)}/${margin.toFixed(2)}` : `拒绝:${why}`);
 
@@ -550,6 +545,7 @@ export async function runVisionRound(
           `第一阶段(${pickState})[${input.source}]: 卡片 ${input.cards.length} 张 → 出标签 ${labels.length} 个` +
           ` ${input.trace}` +
           ` [得分/分差 ${perCard.join(' ')}]` +
+          (hitCandidates.length > 0 ? ` [候选 ${hitCandidates.join(' ')}]` : '') +
           (labels[0] && firstCard
             ? ` 标签0@(${labels[0].x.toFixed(0)},${labels[0].y.toFixed(0)}) ${labels[0].w}x${labels[0].h}` +
               ` 卡0 x=${firstCard.x.toFixed(4)} w=${firstCard.w.toFixed(4)}` +
@@ -573,6 +569,7 @@ export async function runVisionRound(
       return finishCards({
         cards: scan.chosen.result.cards,
         geo: scan.chosen.view.geo,
+        region: scan.chosen.view.region,
         source: 'geometry',
         trace,
       });
@@ -654,6 +651,8 @@ export async function runVisionRound(
 
   return finishCards({
     cards: det.cards,
+    // 旧 `detectCards` 返回的是**截屏归一化**矩形（不经过窗口形态换算）→ 恒等映射
+    region: { x: 0, y: 0, w: 1, h: 1 },
     geo: autoGeo.geo,
     source: choice.source,
     trace: `形态=${autoGeo.kind}（自动判，legacy/off 路径不做两形态重试）`,

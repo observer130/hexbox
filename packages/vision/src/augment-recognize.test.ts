@@ -26,6 +26,7 @@ import {
   planOpenRecognition,
   recognizeOpen,
   recognizeReroll,
+  reportFrameSize,
   REROLL_RECT_SHIFT_TOLERANCE,
 } from './augment-recognize.ts';
 import type { Bitmap, Rect } from './types.ts';
@@ -490,4 +491,28 @@ test('recognizeReroll：nameMatches 命中时不再读取卡片像素（主进�
   assert.equal(readRectCount, 0);
   assert.equal(out.report.cards[0]!.augmentId, 7002);
   assert.equal(out.report.cards[0]!.score, 0.95);
+});
+
+/* ------------------------------------------------------------------ */
+/* 帧尺寸的记忆（2026-11-16 真机：一次失败的刷新不许清掉整排标签）          */
+/* ------------------------------------------------------------------ */
+
+test('reportFrameSize：报告带有效尺寸 → 用它，并刷新记忆', () => {
+  assert.deepEqual(reportFrameSize({ width: 3440, height: 1440 }, { width: 1, height: 1 }), {
+    width: 3440,
+    height: 1440,
+  });
+  assert.deepEqual(reportFrameSize({ width: 1920, height: 1080 }, null), { width: 1920, height: 1080 });
+});
+
+test('reportFrameSize：失败路径的报告不带尺寸 → **沿用上一次**（否则整排标签被清）', () => {
+  const last = { width: 3440, height: 1440 };
+  assert.deepEqual(reportFrameSize({}, last), last);
+  assert.deepEqual(reportFrameSize({ width: 0, height: 1440 }, last), last);
+  assert.deepEqual(reportFrameSize({ width: 3440, height: Number.NaN }, last), last);
+});
+
+test('reportFrameSize：一次都没拿到过尺寸 → null（这时确实不该画，没有坐标可算）', () => {
+  assert.equal(reportFrameSize({}, null), null);
+  assert.equal(reportFrameSize({ width: 0, height: 0 }, null), null);
 });

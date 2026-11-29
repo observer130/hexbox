@@ -70,6 +70,39 @@ export function decideRerollRetry(input: RerollRetryInput): RerollRetryDecision 
   return { drop, retry };
 }
 
+/**
+ * 一次刷新**已经落地**（那张卡重新有了可画内容）→ 把它的重试额度还回去。
+ *
+ * ⚠️ 这是 2026-11-16 真机 bug 的修法（"部分卡片连续刷新的情况下，第二轮出现的
+ *    卡片不显示标签"）：重试额度是**按卡片序号**记的，而一块面板里同一张卡
+ *    可能被刷新**多轮**（录制 20261115-144032 就在同一块面板里出现了两轮：
+ *    544.2s 只换卡 2、551.4s 三张全换）。额度如果不归还，第二轮里那张卡第一次
+ *    查不到强度就会被直接判 drop（= 标签消失），而它本该和第一轮一样先保住旧
+ *    标签、再重认一次。
+ *
+ * 语义边界（别扩大）：
+ *   · 只归还**确实重新有了内容**的卡（调用方按"这张卡这次重认后 augmentId 非空、
+ *     且没有排队重试"算）；
+ *   · 同一次刷新里"第一次失败 → 重试 → 第二次失败"这条底线完全不变：
+ *     失败时这张卡不在 resolved 里，额度不会被归还；
+ *   · 越界 / 重复 / 非整数忽略（一次坏数据不许把别的卡额度吃掉）。
+ */
+export function releaseRerollRetryBudget(
+  retried: readonly number[] | null | undefined,
+  resolved: readonly number[] | null | undefined,
+): number[] {
+  const keep = new Set<number>();
+  for (const i of retried ?? []) {
+    if (!Number.isInteger(i) || i < 0) continue;
+    keep.add(i);
+  }
+  for (const i of resolved ?? []) {
+    if (!Number.isInteger(i) || i < 0) continue;
+    keep.delete(i);
+  }
+  return [...keep].sort((a, b) => a - b);
+}
+
 /* ------------------------------------------------------------------ */
 /* 重认之后"基线指纹"只能前进，不许被回退（同一次刷新只许触发一次重认）      */
 /* ------------------------------------------------------------------ */
