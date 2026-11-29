@@ -30,8 +30,8 @@ pnpm --filter @hexbox/overlay package:dir     # 只出免安装目录（验证�
 > 但新功能等于没生效。构建机需要允许 `onnxruntime-node` 的 postinstall
 > （见 `pnpm-workspace.yaml` 的 `allowBuilds`）。
 >
-> ⚠️ 上表是 **0.1.0** 的本机实测；当前版本（`v0.4.0`）的产物名会变成
-> `hexbox-setup-0.4.0-x64.exe` 等，大小随依赖/代码变化 —— 以 `release/` 实际产物为准。
+> ⚠️ 上表是 **0.1.0** 的本机实测；当前版本（`v0.4.1`）的产物名会变成
+> `hexbox-setup-0.4.1-x64.exe` 等，大小随依赖/代码变化 —— 以 `release/` 实际产物为准。
 >
 > **0.4.0 本机实测（2026-11-15）**：`hexbox-setup-0.4.0-x64.exe` 115,058,831 B
 > （SHA256 `df10542303e9bd91065e9959eec8a5318555328bfc4bdde807c7494660bb5ba1`）、
