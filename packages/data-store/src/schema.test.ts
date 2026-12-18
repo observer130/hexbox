@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { DATA_SCHEMA_VERSION, type Dataset, type RankingSnapshot } from '@hexbox/core';
 
 import {
+  isFutureSchemaError,
   openHttpCache,
   readBuilds,
   readDataset,
@@ -105,6 +106,149 @@ test('readRankings / readBuilds：旧文件（无版本）按 v2 读回并补齐
     );
     assert.equal((await readRankings(dir))?.meta.schemaVersion, DATA_SCHEMA_VERSION);
     assert.equal((await readBuilds(dir))?.meta.schemaVersion, DATA_SCHEMA_VERSION);
+  });
+});
+
+test('读路径：合法 JSON 但信封/集合形状不对 → 带文件名的损坏错误，不当缺文件', async () => {
+  const base = dataset();
+  const ranking = {
+    meta: { source: 't', dataDate: '20261101', fetchedAt: '2026-11-01T00:00:00.000Z' },
+    augments: [],
+    heroes: [],
+  };
+  const builds = {
+    meta: { source: 't', dataDate: '20261101', fetchedAt: '2026-11-01T00:00:00.000Z', count: 0 },
+    details: [],
+  };
+  const cases: readonly {
+    readonly file: 'dataset.json' | 'rankings.json' | 'builds.json';
+    readonly label: string;
+    readonly value: unknown;
+    readonly pattern: RegExp;
+  }[] = [
+    { file: 'dataset.json', label: '数据集', value: null, pattern: /顶层必须是对象/ },
+    { file: 'dataset.json', label: '数据集', value: [], pattern: /顶层必须是对象/ },
+    { file: 'dataset.json', label: '数据集', value: 'hello', pattern: /顶层必须是对象/ },
+    { file: 'dataset.json', label: '数据集', value: { ...base, meta: [] }, pattern: /meta 必须是对象/ },
+    { file: 'dataset.json', label: '数据集', value: { ...base, meta: undefined }, pattern: /meta 必须是对象/ },
+    { file: 'dataset.json', label: '数据集', value: { ...base, augments: {} }, pattern: /augments 必须是数组/ },
+    { file: 'dataset.json', label: '数据集', value: { ...base, champions: null }, pattern: /champions 必须是数组/ },
+    { file: 'dataset.json', label: '数据集', value: { ...base, items: 'x' }, pattern: /items 必须是数组/ },
+    { file: 'dataset.json', label: '数据集', value: { ...base, hextechs: null }, pattern: /hextechs 必须是数组/ },
+    {
+      file: 'dataset.json',
+      label: '数据集',
+      value: {
+        meta: { ...base.meta, schemaVersion: DATA_SCHEMA_VERSION },
+        augments: [],
+        champions: [],
+        items: [],
+      },
+      pattern: /hextechs 必须是数组/,
+    },
+    { file: 'rankings.json', label: '排行榜', value: [], pattern: /顶层必须是对象/ },
+    { file: 'rankings.json', label: '排行榜', value: { ...ranking, meta: null }, pattern: /meta 必须是对象/ },
+    { file: 'rankings.json', label: '排行榜', value: { ...ranking, augments: {} }, pattern: /augments 必须是数组/ },
+    { file: 'rankings.json', label: '排行榜', value: { ...ranking, heroes: {} }, pattern: /heroes 必须是数组/ },
+    { file: 'builds.json', label: '英雄详情', value: null, pattern: /顶层必须是对象/ },
+    { file: 'builds.json', label: '英雄详情', value: { ...builds, meta: 'x' }, pattern: /meta 必须是对象/ },
+    { file: 'builds.json', label: '英雄详情', value: { ...builds, details: {} }, pattern: /details 必须是数组/ },
+    { file: 'builds.json', label: '英雄详情', value: { meta: builds.meta }, pattern: /details 必须是数组/ },
+  ];
+  const readers: Record<string, (root: string) => Promise<unknown>> = {
+    'dataset.json': readDataset,
+    'rankings.json': readRankings,
+    'builds.json': readBuilds,
+  };
+  await withTempDir(async (dir) => {
+    for (const c of cases) {
+      writeFileSync(join(dir, c.file), JSON.stringify(c.value));
+      await assert.rejects(
+        () => readers[c.file]!(dir),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.match(err.message, new RegExp(`缓存${c.label}损坏，请重新同步`));
+          assert.ok(err.message.includes(join(dir, c.file)), `错误必须指出文件: ${err.message}`);
+          assert.match(err.message, c.pattern);
+          return true;
+        },
+      );
+    }
+  });
+});
+
+test('读路径：schemaVersion 类型/取值非法被拒，且不误判为未来版本', async () => {
+  await withTempDir(async (dir) => {
+    for (const version of ['3', null, 1.5, 0, -1, true, {}]) {
+      writeFileSync(
+        join(dir, 'dataset.json'),
+        JSON.stringify({ ...dataset(), meta: { ...dataset().meta, schemaVersion: version } }),
+      );
+      await assert.rejects(
+        () => readDataset(dir),
+        (err: unknown) => {
+          assert.match(String(err), /schema 版本非法/);
+          assert.equal(isFutureSchemaError(err), false);
+          return true;
+        },
+      );
+    }
+  });
+});
+
+test('读路径：未来版本优先按"升级程序"拒绝（形状未知也不误报损坏），isFutureSchemaError 可识别', async () => {
+  const files = ['dataset.json', 'rankings.json', 'builds.json'] as const;
+  const readers: Record<string, (root: string) => Promise<unknown>> = {
+    'dataset.json': readDataset,
+    'rankings.json': readRankings,
+    'builds.json': readBuilds,
+  };
+  await withTempDir(async (dir) => {
+    for (const file of files) {
+      // 更新版本可能换掉 augments/hextechs 等形状：报 version 错误，而不是形状损坏。
+      writeFileSync(join(dir, file), JSON.stringify({ meta: { schemaVersion: DATA_SCHEMA_VERSION + 1 }, payload: {} }));
+      await assert.rejects(
+        () => readers[file]!(dir),
+        (err: unknown) => {
+          assert.match(String(err), /更新版本的 hexbox/);
+          assert.equal(isFutureSchemaError(err), true);
+          return true;
+        },
+      );
+    }
+
+    // 语法损坏不是"未来版本"，不能误触发升级提示。
+    writeFileSync(join(dir, 'dataset.json'), '{ oops');
+    await assert.rejects(
+      () => readDataset(dir),
+      (err: unknown) => {
+        assert.match(String(err), /缓存数据集损坏/);
+        assert.equal(isFutureSchemaError(err), false);
+        return true;
+      },
+    );
+  });
+});
+
+test('读路径：未知额外字段不被拒绝（前向兼容），显式 v1 仍可缺 hextechs', async () => {
+  await withTempDir(async (dir) => {
+    writeFileSync(
+      join(dir, 'dataset.json'),
+      JSON.stringify({
+        meta: { source: 't', patch: null, fetchedAt: '2026-01-01T00:00:00.000Z', schemaVersion: 1, extra: 'keep' },
+        augments: [],
+        champions: [],
+        items: [],
+        futureField: { nested: true },
+        extraArray: ['x'],
+      }),
+    );
+    const ds = (await readDataset(dir)) as unknown as Record<string, unknown>;
+    assert.deepEqual(ds.futureField, { nested: true });
+    assert.deepEqual(ds.extraArray, ['x']);
+    assert.equal((ds.hextechs as unknown[]).length, 0, 'v1 缺 hextechs → 迁移补空数组');
+    assert.equal((ds.meta as { schemaVersion: number }).schemaVersion, DATA_SCHEMA_VERSION);
+    assert.equal((ds.meta as { extra: string }).extra, 'keep');
   });
 });
 

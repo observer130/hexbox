@@ -12,6 +12,8 @@
  *     不阻断其它文件（`pnpm sync` 一直如此）；
  *   · **空的绝不写**：拿不到数据时保留旧文件，而不是用空数组覆盖 ——
  *     否则一次网络抖动就会把用户本地的可用数据清空；
+ *   · **未来 schema 的文件绝不覆盖**：旧程序读到更新版本写的数据必须报错并提示升级，
+ *     不能当缺文件用当前版本重新同步 —— 否则会把新版数据静默降级丢掉；
  *   · 原子写由 `@hexbox/data-store` 保证（`.tmp` → rename），读方永远看不到半截文件。
  *
  * 可测性：所有网络/写盘都通过注入点进来（provider 数组、store、fetch），
@@ -40,6 +42,7 @@ import {
 } from '@hexbox/core';
 import { fetchHeroDetails } from '@hexbox/provider-tencent';
 import {
+  isFutureSchemaError,
   openHttpCache,
   readBuilds,
   readDataset,
@@ -662,6 +665,20 @@ function carryNames(pack: TemplatePack, previousEncoded: string | null): Templat
 }
 
 /**
+ * 读取旧数据文件；普通损坏（JSON 语法/形状/非法版本）当缺失由本次同步覆盖修复，
+ * **但未来 schema 的错误必须原样冒泡**：把它当缺失会让旧程序用当前版本覆盖新版数据
+ * （静默降级丢数据）。冒泡发生在任何写入之前，CLI/悬浮窗据此提示"请升级程序"。
+ */
+async function readPreviousOrNull<T>(read: () => Promise<T | null>): Promise<T | null> {
+  try {
+    return await read();
+  } catch (err) {
+    if (isFutureSchemaError(err)) throw err;
+    return null;
+  }
+}
+
+/**
  * 跑一次完整同步：图鉴 → 榜单 → 单英雄详情 → 头像模板（按需）。
  *
  * 阶段之间**互不阻断**：任何一个阶段失败都只记录到 `failures`，
@@ -708,11 +725,11 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
   const aborted = (): boolean => signal?.aborted === true;
   const emit = (progress: SyncProgress): void => options.onProgress?.(progress);
 
-  // 旧文件：用于"空不覆盖"与模板重建判据
-  const previousDataset = await store.readDataset(root).catch(() => null);
-  const previousRankings = await store.readRankings(root).catch(() => null);
-  const previousBuilds = await store.readBuilds(root).catch(() => null);
-  const previousTemplates = await store.readTemplates(root).catch(() => null);
+  // 旧文件：用于"空不覆盖"与模板重建判据；损坏当缺失，未来 schema 绝不吞。
+  const previousDataset = await readPreviousOrNull(() => store.readDataset(root));
+  const previousRankings = await readPreviousOrNull(() => store.readRankings(root));
+  const previousBuilds = await readPreviousOrNull(() => store.readBuilds(root));
+  const previousTemplates = await readPreviousOrNull(() => store.readTemplates(root));
 
   let dataDate =
     previousRankings?.meta.dataDate ??

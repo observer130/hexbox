@@ -277,6 +277,31 @@ test('checkFreshness：fetchedAt 解析不出来时必须判**过期**（NaN > 2
   assert.equal(checkRankingsFreshness(makeRankings('garbage', '20261005')).stale, true);
 });
 
+test('checkFreshness：fetchedAt 在未来时判过期（负年龄不能永远"新鲜"）', () => {
+  // 本机时钟回拨/上游时间戳超前：继续用旧数据的代价远小于永远不更新。
+  const future = new Date(Date.now() + 48 * 3_600_000).toISOString();
+  const f = checkFreshness(makeDataset(future));
+  assert.equal(f.exists, true);
+  assert.equal(f.fetchedAt, future);
+  assert.equal(f.stale, true);
+  assert.ok((f.ageHours ?? 0) < 0, '保留真实负年龄供诊断，不伪造成 0');
+});
+
+test('checkRankingsFreshness：fetchedAt 在未来时同样判过期（含 1 秒超前边界）', () => {
+  for (const aheadMs of [1_000, 60 * 60_000, 48 * 3_600_000]) {
+    const future = new Date(Date.now() + aheadMs).toISOString();
+    const f = checkRankingsFreshness(makeRankings(future, '20261005'));
+    assert.equal(f.exists, true);
+    assert.equal(f.stale, true, `${aheadMs}ms 后的 fetchedAt 应判过期`);
+    assert.ok((f.ageHours ?? 0) < 0);
+  }
+  // 正常刚抓取（略早于 now）仍然新鲜：只拦未来时间，不放宽已有的过期/非法判定。
+  assert.equal(
+    checkRankingsFreshness(makeRankings(new Date(Date.now() - 1_000).toISOString(), '20261005')).stale,
+    false,
+  );
+});
+
 test('原子写：临时文件名唯一，并发写同一份文件互不踩踏', async () => {
   await withTempDir(async (dir) => {
     // 托盘「更新数据」+ 命令行 `pnpm sync` 同时跑就是这种情形。

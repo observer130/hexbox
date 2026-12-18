@@ -1,5 +1,5 @@
 /**
- * 同步引擎测试（不联网、不碰磁盘）
+ * 同步引擎测试（不联网；仅未来 schema/损坏修复两个边界用真实临时目录，其余用内存存储）
  *
  * 覆盖的是"更新数据"最容易出事的几条语义：
  *   · 部分源失败 → 仍写成功的部分；
@@ -11,7 +11,11 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
+import { DATA_SCHEMA_VERSION } from '@hexbox/core';
 import type {
   ChampionDetail,
   ChampionDetailSet,
@@ -35,6 +39,7 @@ import {
   mergeStaticDatasets,
   collectionShrank,
   computeJoinCoverage,
+  fileSyncStore,
   runDataSync,
   syncExitCode,
   templatesRequiredCount,
@@ -999,4 +1004,96 @@ test('computeJoinCoverage：口径正确，且能查出"文件非空但一条也
   assert.equal(broken[0]?.hit, 0, 'hextechs 为空时海克斯榜一条也 join 不上');
   assert.equal(broken[0]?.total, 3);
   assert.equal(broken.length, 2, '没有 builds 时不产生详情那一行');
+});
+
+/* ------------------------------------------------------------------ */
+/* 旧数据文件边界：未来 schema 绝不覆盖，真实损坏可覆盖修复             */
+/* ------------------------------------------------------------------ */
+
+test('runDataSync：旧文件是未来 schema → 错误冒泡、零写入、原文件不动（不许降级覆盖）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hexbox-sync-future-'));
+  try {
+    for (const file of ['dataset.json', 'rankings.json', 'builds.json'] as const) {
+      const path = join(dir, file);
+      const futureText = JSON.stringify({
+        meta: { schemaVersion: DATA_SCHEMA_VERSION + 1, futureOnly: true },
+        payload: { 新版: true },
+      });
+      writeFileSync(path, futureText);
+      let providerCalls = 0;
+      await assert.rejects(
+        () =>
+          runDataSync({
+            storeRoot: dir,
+            store: fileSyncStore,
+            staticProviders: [
+              staticProvider('cdragon', async () => {
+                providerCalls++;
+                return ds('cdragon', { champions: [champion(1)] });
+              }),
+            ],
+            rankingProviders: [
+              rankingProvider('tencent', async () => {
+                providerCalls++;
+                return snapshot('20261005', { heroes: [{ championId: 1 } as never] });
+              }),
+            ],
+            fetchDetails: async (ids) => {
+              providerCalls++;
+              return ids.map((id) => detail(id));
+            },
+            buildTemplates: async () => {
+              providerCalls++;
+              return packOf([1]);
+            },
+            encodeTemplates: (pack) => encodePack(pack),
+            signal: new AbortController().signal,
+          }),
+        (err: unknown) => {
+          assert.match(String(err), /更新版本的 hexbox/);
+          assert.equal((err as { code?: string }).code, 'future-schema');
+          return true;
+        },
+      );
+      assert.equal(providerCalls, 0, `${file}: 拒绝必须发生在任何拉取/写入之前`);
+      assert.equal(readFileSync(path, 'utf8'), futureText, `${file}: 新版数据必须原样保留`);
+      assert.deepEqual(readdirSync(dir), [file], `${file}: 零写入（无其它数据文件/.tmp）`);
+      rmSync(path);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runDataSync：旧文件真实损坏 → 当缺失由本次同步覆盖修复（恢复通道仍在）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hexbox-sync-corrupt-'));
+  try {
+    const path = join(dir, 'dataset.json');
+    writeFileSync(path, '{ 这不是合法 JSON');
+    const report = await runDataSync({
+      storeRoot: dir,
+      store: fileSyncStore,
+      staticProviders: [staticProvider('cdragon', async () => ds('cdragon', { champions: [champion(1)] }))],
+      rankingProviders: [
+        rankingProvider('tencent', async () => snapshot('20261005', { heroes: [{ championId: 1 } as never] })),
+      ],
+      fetchDetails: async (ids) => ids.map((id) => detail(id)),
+      buildTemplates: async () => packOf([1]),
+      encodeTemplates: (pack) => encodePack(pack),
+      signal: new AbortController().signal,
+    });
+
+    assert.equal(report.ok, true);
+    assert.ok(report.wrote.includes('dataset'));
+    const repaired = JSON.parse(readFileSync(path, 'utf8')) as Dataset;
+    assert.equal(repaired.meta.schemaVersion, DATA_SCHEMA_VERSION);
+    assert.deepEqual(repaired.champions.map((c) => c.id), [1]);
+    assert.deepEqual(
+      readdirSync(dir).filter((f) => f.endsWith('.tmp')),
+      [],
+      '修复写不得残留临时文件',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
