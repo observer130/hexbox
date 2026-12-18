@@ -101,11 +101,14 @@ async function writeJsonAtomic(path: string, value: unknown): Promise<string> {
   return writeAtomic(path, JSON.stringify(value, null, 2));
 }
 
-/** 读取 JSON；不存在返回 null，内容损坏则抛带路径的可诊断错误。 */
-async function readJson<T>(path: string, label: string): Promise<T | null> {
-  if (!existsSync(path)) return null;
+/**
+ * 读取 JSON；文件不存在返回 `undefined`（与文件内容恰好是 JSON `null` 区分开），
+ * 语法损坏则抛带路径的可诊断错误。
+ */
+async function readJson(path: string, label: string): Promise<unknown> {
+  if (!existsSync(path)) return undefined;
   try {
-    return JSON.parse(await readFile(path, 'utf8')) as T;
+    return JSON.parse(await readFile(path, 'utf8')) as unknown;
   } catch (err) {
     throw new Error(`缓存${label}损坏，请重新同步: ${path}\n${String(err)}`);
   }
@@ -115,25 +118,74 @@ async function readJson<T>(path: string, label: string): Promise<T | null> {
 /* schema 版本：写入时补齐、读取时校验/迁移（审查 P2）                    */
 /* ------------------------------------------------------------------ */
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 形状损坏与 JSON 语法损坏同一口径：带文件名/字段名，便于定位与重新同步。 */
+function corruptError(label: string, path: string, detail: string): Error {
+  return new Error(`缓存${label}损坏，请重新同步: ${path}\n${detail}`);
+}
+
+/**
+ * 读取前的信封校验：顶层与 `meta` 都必须是对象。
+ *
+ * 合法 JSON 不等于合法缓存：`[]`、`"text"`、`null`、`{"meta":[]}` 以前会被
+ * 当成"缺省 v1"放行，随后在调用方 `.length` / 字段访问处炸出难懂的 TypeError，
+ * 或被同步流程误当缺文件。先校验结构，再读版本号。
+ */
+function expectEnvelope(value: unknown, label: string, path: string): Record<string, unknown> {
+  if (!isRecord(value)) throw corruptError(label, path, '顶层必须是对象');
+  if (!isRecord(value.meta)) throw corruptError(label, path, 'meta 必须是对象');
+  return value;
+}
+
+/** 已知顶层集合必须是数组（不约束额外未知字段与数组元素，避免过度校验）。 */
+function expectArrayField(
+  raw: Record<string, unknown>,
+  field: string,
+  label: string,
+  path: string,
+): void {
+  if (!Array.isArray(raw[field])) throw corruptError(label, path, `${field} 必须是数组`);
+}
+
+const FUTURE_SCHEMA_ERROR_CODE = 'future-schema';
+
+function futureSchemaError(message: string): Error {
+  return Object.assign(new Error(message), { code: FUTURE_SCHEMA_ERROR_CODE });
+}
+
+/**
+ * 是否"文件来自更新版本的 hexbox"错误。
+ *
+ * 同步流程据此把它**原样冒泡**（提示升级、绝不覆盖新版数据），
+ * 而不是和普通损坏一样当缺失去修复。消息文本与既有错误完全一致。
+ */
+export function isFutureSchemaError(error: unknown): boolean {
+  return error instanceof Error && (error as { code?: unknown }).code === FUTURE_SCHEMA_ERROR_CODE;
+}
+
 /**
  * 校验数据文件版本；返回实际版本（缺省按 1 = 0.2 及以前）。
  *
  * 大于当前支持的版本 → **明确拒绝**：未知格式"尽力解析"只会更难排查；
  * 提示升级程序（或删掉旧数据重新同步）。
  */
-function readSchemaVersion(label: string, raw: unknown): number {
-  const meta = (raw as { meta?: { schemaVersion?: unknown } } | null)?.meta;
-  const version = meta?.schemaVersion;
-  if (typeof version === 'number' && !Number.isInteger(version)) {
+function readSchemaVersion(label: string, raw: Record<string, unknown>): number {
+  const meta = raw.meta;
+  const version = isRecord(meta) ? meta.schemaVersion : undefined;
+  if (version === undefined) return 1;
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
     throw new Error(`${label}的 schema 版本非法（${String(version)}），请重新同步`);
   }
-  if (typeof version === 'number' && version > DATA_SCHEMA_VERSION) {
-    throw new Error(
+  if (version > DATA_SCHEMA_VERSION) {
+    throw futureSchemaError(
       `${label}由更新版本的 hexbox 生成（schema ${version}，当前支持 ${DATA_SCHEMA_VERSION}）：` +
         '请升级程序，或删除旧数据后重新同步',
     );
   }
-  return typeof version === 'number' ? version : 1;
+  return version;
 }
 
 /** 写盘前统一盖上当前 schema 版本（所有写入路径唯一入口）。 */
@@ -163,10 +215,22 @@ export async function writeDataset(root: string, dataset: Dataset): Promise<stri
 
 /** 读取数据集；不存在时返回 null（而非抛错，便于调用方决定降级策略）。 */
 export async function readDataset(root: string): Promise<Dataset | null> {
-  const raw = await readJson<Dataset>(resolveStorePaths(root).dataset, '数据集');
-  if (raw === null) return null;
-  readSchemaVersion('数据集', raw);
-  return migrateDataset(raw);
+  const path = resolveStorePaths(root).dataset;
+  const raw = await readJson(path, '数据集');
+  if (raw === undefined) return null;
+  const record = expectEnvelope(raw, '数据集', path);
+  // 版本判断必须早于形状校验：更新版本的数据格式未知，不能误报为"损坏"。
+  const version = readSchemaVersion('数据集', record);
+  expectArrayField(record, 'augments', '数据集', path);
+  expectArrayField(record, 'champions', '数据集', path);
+  expectArrayField(record, 'items', '数据集', path);
+  if (record.hextechs === undefined) {
+    // v1 旧文件本来没有 hextechs（migrateDataset 补空数组）；v2 起该数组必填。
+    if (version >= 2) throw corruptError('数据集', path, 'hextechs 必须是数组（schema 2 起必填）');
+  } else {
+    expectArrayField(record, 'hextechs', '数据集', path);
+  }
+  return migrateDataset(record as unknown as Dataset);
 }
 
 /** 写入排行榜快照（原子写，与 dataset 独立；自动补齐 schema 版本）。 */
@@ -176,10 +240,14 @@ export async function writeRankings(root: string, snapshot: RankingSnapshot): Pr
 
 /** 读取排行榜快照；不存在时返回 null。 */
 export async function readRankings(root: string): Promise<RankingSnapshot | null> {
-  const raw = await readJson<RankingSnapshot>(resolveStorePaths(root).rankings, '排行榜');
-  if (raw === null) return null;
-  readSchemaVersion('排行榜', raw);
-  return stampSchema(raw);
+  const path = resolveStorePaths(root).rankings;
+  const raw = await readJson(path, '排行榜');
+  if (raw === undefined) return null;
+  const record = expectEnvelope(raw, '排行榜', path);
+  readSchemaVersion('排行榜', record);
+  expectArrayField(record, 'augments', '排行榜', path);
+  expectArrayField(record, 'heroes', '排行榜', path);
+  return stampSchema(record as unknown as RankingSnapshot);
 }
 
 /**
@@ -195,10 +263,13 @@ export async function writeBuilds(root: string, set: ChampionDetailSet): Promise
 
 /** 读取单英雄详情集合；不存在时返回 null（悬浮窗据此降级）。 */
 export async function readBuilds(root: string): Promise<ChampionDetailSet | null> {
-  const raw = await readJson<ChampionDetailSet>(resolveStorePaths(root).builds, '英雄详情');
-  if (raw === null) return null;
-  readSchemaVersion('英雄详情', raw);
-  return stampSchema(raw);
+  const path = resolveStorePaths(root).builds;
+  const raw = await readJson(path, '英雄详情');
+  if (raw === undefined) return null;
+  const record = expectEnvelope(raw, '英雄详情', path);
+  readSchemaVersion('英雄详情', record);
+  expectArrayField(record, 'details', '英雄详情', path);
+  return stampSchema(record as unknown as ChampionDetailSet);
 }
 
 /**
@@ -313,7 +384,8 @@ export function checkFreshness(dataset: Dataset | null, maxAgeHours = 24): Fresh
     exists: true,
     fetchedAt: dataset.meta.fetchedAt,
     ageHours,
-    stale: ageHours > maxAgeHours,
+    // 未来时间（本机时钟回拨/上游时间戳超前）不算"负年龄新鲜"，否则会一直不更新。
+    stale: ageHours > maxAgeHours || ageHours < 0,
   };
 }
 
@@ -332,6 +404,7 @@ export function checkRankingsFreshness(
     exists: true,
     fetchedAt: snapshot.meta.fetchedAt,
     ageHours,
-    stale: ageHours > maxAgeHours,
+    // 同 checkFreshness：未来时间判过期。
+    stale: ageHours > maxAgeHours || ageHours < 0,
   };
 }
