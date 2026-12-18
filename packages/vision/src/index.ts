@@ -17,6 +17,10 @@ export * from './augment-cadence.ts';
 export * from './augment-ocr.ts';
 export * from './augment-ocr-neural.ts';
 export * from './augment-trigger.ts';
+// 逐卡「不画」的机器可读原因（快照 items[].withholdReason 与日志同一个判定）
+export * from './augment-withhold-reason.ts';
+// 识别报告的在案请求账本与弃权判定（防已关/旧面板的迟到报告污染新面板）
+export * from './augment-report-gate.ts';
 // 开边沿整批识别的两个纯决策（原生重检失败 → 门控矩形兜底；失败后**有界**重试）
 export * from './augment-open-recognize.ts';
 // 全分辨率识别的**纯函数核心**（渲染端 worker 与离线回放共用同一份）

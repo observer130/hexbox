@@ -841,6 +841,12 @@ app.whenReady().then(async () => {
       trigger: snap.trigger,
       frames: saved,
       recognized: snap.recognized,
+      /**
+       * 被报告门控**弃权**的识别报告（迟到 / 无主 / 面板已关 / 链路已停）。
+       * 这些报告不进 `recognized`、不更新状态机、不推标签 —— 这里留机器可读的
+       * 原因与当时的面板代号，事后复盘"为什么那次识别没有下文"（见 docs/AUGMENT-PANEL.md）。
+       */
+      droppedRecognitions: snap.droppedRecognitions,
       // S5.4c：强度标签（与 recognized 一一对应）。每条的 items 里记了
       // 「档位字母 + 标签矩形（归一化/屏幕坐标）+ 有没有画」，复盘不必截图。
       //
@@ -876,7 +882,14 @@ app.whenReady().then(async () => {
         'pixel 模式：cadence.share.idle 越高越省；active 占比异常高说明有假阳性在反复升频。',
         'api 模式：常态应**一帧不取**（openEdges 只应出现在死亡触发的窗口内）；配合 api-trigger.csv 复盘。',
         'labels.events：每张卡的 tier 与 pickRate 都来自该英雄的 augment_json_irank；augmentId 为 null' +
-          '（认不准）或查不到 tier 的卡**不画**，items[].drawn 会是 false。',
+          '（认不准）或查不到 tier 的卡**不画**，items[].drawn 会是 false，' +
+          'items[].withholdReason 给出机器可读原因（card-unrecognized / champion-unknown / ' +
+    'tier-table-empty / augment-not-in-table / coordinates-unavailable）；' +
+          'withholdReason === null ⇔ 这张卡真的进了屏幕推送（drawn === true）。' +
+          '（旧产物没有该字段；drawn 在旧产物里只表示"进了标签层"，几何未就绪时也会是 true。）',
+        'droppedRecognitions：被报告门控弃权的识别回执（reason: session-stopped / unattributed / ' +
+          'panel-closed / stale-panel）—— 它们不进 recognized、不更新任何状态机、不清标签也不推标签；' +
+          'requestEpoch/currentEpoch 是请求发出时与弃权时的面板代号。',
         'labels.events[].origin：该次是「开边沿整批识别」（open）还是「面板停留期间单卡刷新后的重识别」' +
           '（reroll）；reroll 时 refreshed 给出被重认的卡号、tookMs 是这次重识别的耗时。',
         'labels.events[].pickRate 缺失/为 0 时标签**只少那一行**（字母照画）—— 绝不猜一个百分比。',
@@ -888,7 +901,7 @@ app.whenReady().then(async () => {
           '内容 = 大号档位字母 + 两侧尖括号 + 「选取率 x%」行。',
         'labels.reroll：面板停留期间的**单卡刷新**检测（每张卡最多刷新一次）——' +
           'detected 是"发现某张卡被换掉"的次数，events[].distance 是判定的结构距离（阈值见 threshold）。' +
-          '刷新后**查不到强度/认不出**的卡会立刻清掉它自己的标签（labels.events 的 items[].drawn=false）。',
+        '刷新后**查不到强度/认不出**的卡会立刻清掉它自己的标签（labels.events 的 items[].drawn=false、withholdReason 非 null）。',
         'labels.championIdSource：本局英雄是从哪条数据面认出来的' +
           '（activePlayer-raw / activePlayer-name / lcu-champsession / gameflow-self / none）。' +
           '**none 表示一张标签都没画** —— 档位以英雄为准，认错英雄等于整局显示别人的强度表。',
@@ -932,9 +945,21 @@ app.whenReady().then(async () => {
         (i) => i.tier !== null && i.pickRate !== null && i.pickRate > 0,
       );
       const rerollEvents = snap.labels.filter((e) => e.origin === 'reroll');
+      const withheld = labelItems.filter((i) => i.withholdReason !== null);
+      const withheldBy = new Map<string, number>();
+      for (const i of withheld) {
+        const key = i.withholdReason as string;
+        withheldBy.set(key, (withheldBy.get(key) ?? 0) + 1);
+      }
       console.log(
-        `强度标签：${labelItems.filter((i) => i.tier !== null).length} 张画了（共 ${labelItems.length} 张卡）` +
+        `强度标签：${labelItems.filter((i) => i.withholdReason === null).length} 张画了（共 ${labelItems.length} 张卡）` +
+          (withheld.length > 0
+            ? `、${withheld.length} 张未画（${[...withheldBy].map(([k, n]) => `${k}×${n}`).join(' / ')}）`
+            : '') +
           `、其中 ${withPick.length} 张带「选取率」行` +
+          (snap.droppedRecognitions.length > 0
+            ? `、弃权识别报告 ${snap.droppedRecognitions.length} 条`
+            : '') +
           `，本局英雄 #${snap.champion.championId}（来源 ${snap.champion.source}` +
           `${snap.champion.name !== '' ? ` / ${snap.champion.name}` : ''}）` +
           `、强度表 ${snap.champion.tierCount} 条`,

@@ -342,11 +342,20 @@ export class AugmentStream {
    * @param opts.only 面板**停留期间**某几张卡被刷新了 → 只重认这几张
    *   （见 `vision/augment-reroll.ts`）：只把这几张卡的区域按原生分辨率取出来，
    *   其余卡的识别结果由主进程原样保留 —— 不要三张一起重算（白跑 OCR）。
+   * @param opts.requestId 控制器生成的唯一请求关联号；随命令下发给 worker，
+   *   worker 在对应报告（成功/失败）里原样回传，控制器据此精确配对在案请求。
    */
-  recognize(opts: { readonly only?: readonly number[] } = {}): void {
+  recognize(opts: { readonly only?: readonly number[]; readonly requestId?: string } = {}): void {
     if (!this.win || this.win.isDestroyed()) return;
-    if (opts.only && opts.only.length > 0) {
-      this.win.webContents.send('augment:worker-command', 'recognize', { only: [...opts.only] });
+    const only = opts.only && opts.only.length > 0 ? [...opts.only] : null;
+    const requestId =
+      typeof opts.requestId === 'string' && opts.requestId.length > 0 ? opts.requestId : null;
+    const payload: { only?: readonly number[]; requestId?: string } = {
+      ...(only !== null ? { only } : {}),
+      ...(requestId !== null ? { requestId } : {}),
+    };
+    if (payload.only !== undefined || payload.requestId !== undefined) {
+      this.win.webContents.send('augment:worker-command', 'recognize', payload);
       return;
     }
     this.win.webContents.send('augment:worker-command', 'recognize');

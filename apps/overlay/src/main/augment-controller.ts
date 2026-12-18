@@ -73,12 +73,17 @@ import {
   augmentStopClearsLabels,
   augmentTierLabelsLocked,
   augmentTierTable,
+  augmentWithholdReason,
+  augmentWithholdReasonLabel,
   createAugmentTrigger,
   createCadencePolicy,
   createCloseConfirm,
   createPanelTracker,
+  consumePendingRecognition,
   decideOpenRecognitionRetry,
+  decideReportGate,
   decideRerollRetry,
+  findPendingRecognition,
   fingerprintDistance,
   formatApiTraceLine,
   formatCaptureWindowLine,
@@ -88,6 +93,7 @@ import {
   mergeRefreshedCards,
   panelGateEvidence,
   releaseRerollRetryBudget,
+  reportDropReasonLabel,
   reportFrameSize,
   rerolledCardIndices,
   toScreenTierLabels,
@@ -97,13 +103,16 @@ import {
   type AugmentClearReason,
   type AugmentCardFingerprint,
   type AugmentSessionFramePayload,
+  type AugmentWithholdReason,
   type CadenceMode,
   type LabelRowLock,
   type PanelDetection,
   type PanelPresence,
   type PanelReading,
+  type PendingRecognition,
   type PhysicalRect,
   type Rect,
+  type ReportDropReason,
   type RerollCardState,
   type ScreenAugmentTierLabel,
   // 悬停提示框文案（纯函数；海克斯那条的口径说明在 vision 里单测锁死）
@@ -366,14 +375,28 @@ export interface AugmentRecognizedRow {
   readonly fingerprintStds: readonly (number | null)[];
 }
 
-/** 一张卡的标签结果（`drawn=false` 时给出"为什么没画"的依据字段）。 */
+/**
+ * 一张卡的标签结果。
+ *
+ * 两个字段合起来回答"这张卡到底画没画、没画为什么"：
+ *   · `withholdReason === null` ⇔ 这张卡**真的进了屏幕推送**（`drawn === true`）；
+ *   · 否则 `withholdReason` 是稳定的机器可读原因码（`vision/augment-withhold-reason.ts`），
+ *     优先级：`card-unrecognized` > `champion-unknown` > `tier-table-empty` >
+ *     `augment-not-in-table` > `coordinates-unavailable`。
+ * `rect` / `screen` 是"**有可画内容时**算出的矩形"：`screen` 只在真的推送了才有值；
+ * `drawn` 的语义是**屏幕上真的画了**（旧实现只看 `labels`，缺帧尺寸/几何时
+ * `drawn:true` 而屏幕空白，正是 P0 要修的可观测性缺口）。
+ */
 export interface AugmentLabelItemRow {
   readonly index: number;
   readonly augmentId: number | null;
   readonly name: string | null;
   readonly tier: string | null;
   readonly pickRate: number | null;
+  /** 屏幕上真的画了这张卡（进了 `toScreenTierLabels` 的结果且标签层已推送）。 */
   readonly drawn: boolean;
+  /** `null` = 真的推送了；否则为没画的机器可读原因码。 */
+  readonly withholdReason: AugmentWithholdReason | null;
   /** 标签矩形（截屏归一化）。 */
   readonly rect: Rect | null;
   /** 屏幕逻辑坐标（DIP）；算不出为 null。 */
@@ -410,6 +433,31 @@ export interface AugmentRerollRow {
   readonly distance: readonly number[];
   readonly threshold: number;
   readonly pollMs: number;
+}
+
+/**
+ * 一条被**弃权**（不应用）的识别报告（P0 可观测性：迟到 / 无主 / 收工后的报告）。
+ *
+ * 识别是异步的：命令发出后面板可能先关、先重开，甚至链路先停。被弃权的报告
+ * 对状态机而言从未发生（不写 `currentCards` / 基线 / 标签），但必须留下一条
+ * 可核对的账：否则"面板关了标签又冒出来""新面板挂了旧面板的档位"只能靠猜。
+ * 判定与原因码见 `vision/augment-report-gate.ts`。
+ */
+export interface AugmentDroppedRecognitionRow {
+  readonly atMs: number;
+  readonly origin: RecognizeOrigin;
+  /** `session-stopped` | `unattributed` | `panel-closed` | `stale-panel`。 */
+  readonly reason: ReportDropReason;
+  /** 人读补充说明（含请求面板代号与当前面板代号的关系）。 */
+  readonly detail: string;
+  readonly ok: boolean;
+  readonly tookMs: number;
+  /** `origin==='reroll'` 时报告声明的重认卡号（0 基）；`open` 为空。 */
+  readonly refreshed: readonly number[];
+  /** 配对到的在案请求属于哪块面板（`null` = 没配上）。 */
+  readonly requestEpoch: number | null;
+  /** 报告到达时的当前面板代号。 */
+  readonly currentEpoch: number;
 }
 
 /** 触发方式的复盘信息（api 模式：常态是否真的一帧不取）。 */
@@ -487,6 +535,8 @@ export interface AugmentChainSnapshot {
   /** API 采样日志的 CSV 行（`ms,gameTime,level,isDead,respawnTimer,capture,pending,reason`）。 */
   readonly apiLog: readonly string[];
   readonly recognized: readonly AugmentRecognizedRow[];
+  /** 被弃权的识别报告账本（迟到 / 无主 / 收工后；见 `AugmentDroppedRecognitionRow`）。 */
+  readonly droppedRecognitions: readonly AugmentDroppedRecognitionRow[];
   readonly labels: readonly AugmentLabelRow[];
   readonly reroll: {
     readonly pollMs: number;
@@ -649,7 +699,11 @@ export interface AugmentChainObserver {
 export interface AugmentCaptureSource {
   start(display: Electron.Display): Promise<boolean>;
   setCadence(intervalMs: number): void;
-  recognize(opts?: { readonly only?: readonly number[] }): void;
+  /**
+   * 发一条识别命令。`only` 非空 = 单卡重随；`requestId` = 控制器生成的唯一关联号，
+   * 截屏源/worker/回放源必须在对应的 `RecognizedReport` 里原样回传（成功与失败都带）。
+   */
+  recognize(opts?: { readonly only?: readonly number[]; readonly requestId?: string }): void;
   unwatch(): void;
   stop(): void;
 }
@@ -943,6 +997,24 @@ export class AugmentController {
   /* ── 产物行 ── */
   private recognizedRows: AugmentRecognizedRow[] = [];
   private labelRows: AugmentLabelRow[] = [];
+  /** 被弃权的识别报告（迟到 / 无主 / 收工后）；见 `AugmentDroppedRecognitionRow`。 */
+  private droppedRecognitionRows: AugmentDroppedRecognitionRow[] = [];
+  /**
+   * 面板代号：每块面板的开边沿 +1（关闭边沿**不**减）。
+   *
+   * 在案识别请求带着发出时的代号；报告回来时若代号已变（旧面板关闭后新面板已开），
+   * 这份迟到报告只能被弃权（`stale-panel`），绝不能当成新面板的识别结果。
+   */
+  private panelEpoch = 0;
+  /**
+   * 在案识别请求账本：`requestRecognition()` 在**发出命令前**登记（带唯一
+   * `requestId`），`onRecognized` 优先按报告回传的 `requestId` 精确配对后销账；
+   * 只有不带号的旧报告才退回 `{ origin, refreshed }` 形状 + FIFO 配对。配不上
+   * 任何一项的报告安全弃权（`unattributed`）—— 绝不盲配给"当前"面板。
+   */
+  private pendingRecognitions: PendingRecognition[] = [];
+  /** 识别请求关联号的自增序号（`rq-<n>`，控制器生命周期内唯一）。 */
+  private requestSeq = 0;
 
   /* ── 注入缝（构造时定死；见 `AugmentControllerDeps`）── */
   /** 单调时钟（回放用虚拟时钟）。 */
@@ -1178,6 +1250,9 @@ export class AugmentController {
     this.state = 'stopped';
     this.sessionToken = 0;
     this.streamToken = 0;
+    // 在案请求一并作废：收工后的迟到回调只会被记成 session-stopped（或 unattributed），
+    // 绝不能留到下一次 start() 里被误配上（resetSession 也会清，这里先清一次更直观）。
+    this.pendingRecognitions = [];
     if (augmentStopClearsLabels(options.clearLabels)) {
       this.clearLabels(AUGMENT_CLEAR_REASONS.chainStop, why);
     } else {
@@ -1277,6 +1352,7 @@ export class AugmentController {
       },
       apiLog: [...this.apiRows],
       recognized: [...this.recognizedRows],
+      droppedRecognitions: [...this.droppedRecognitionRows],
       labels: [...this.labelRows],
       reroll: {
         pollMs: REROLL_POLL_MS,
@@ -1340,6 +1416,9 @@ export class AugmentController {
     this.sincePrevMs = [];
     this.recognizedRows = [];
     this.labelRows = [];
+    this.droppedRecognitionRows = [];
+    this.panelEpoch = 0;
+    this.pendingRecognitions = [];
     this.rerollRows = [];
     this.rerollCount = 0;
     this.currentCards = [];
@@ -1660,7 +1739,12 @@ export class AugmentController {
     const nowMs = timing.atMs;
     let cadenceLabel: string;
     let cadenceMode: CadenceMode | null = null;
-    if (this.triggerMode === 'api') {
+    // ⚠️ 已退回像素节流（`apiFallback`）后**不能再走 API 分支**：API 轮询此时已经
+    //    不再下发间隔（见 startApiPolling 的 `!this.apiFallback && d.changed`），
+    //    而本分支的 `apiCaptureInterval()` 在 API 不可用时给的是 0 → 面板期间也
+    //    一帧不取，"退回像素节流"名存实亡（整局零帧、面板一张标签都不出）。
+    //    所以只有真正的 api 模式（尚未退回）才走这里；退回后与 pixel 模式同一套节流。
+    if (this.triggerMode === 'api' && !this.apiFallback) {
       // ── 关闭**确认**（见 `vision/augment-close-confirm.ts`）─────────────────
       //
       // ⚠️ 关闭边沿**不当场**上报触发状态机：一次误判就会消耗一次待选并
@@ -1761,7 +1845,9 @@ export class AugmentController {
       this.openLastAttemptAtMs = nowMs;
       this.openExpectedCards = reading.cards.length;
       this.openNamedCards = 0;
-      this.stream?.recognize();
+      // 新面板 = 新代号：旧面板的在途报告从此只会被弃权（stale-panel）
+      this.panelEpoch++;
+      this.requestRecognition();
     } else if (reading.edge === 'close') {
       this.deps.observer?.onPanelEdge?.({ atMs: nowMs, kind: 'close' });
       this.closeCount++;
@@ -1848,7 +1934,68 @@ export class AugmentController {
     this.openAttemptPending = true;
     this.openLastAttemptAtMs = nowMs;
     this.logLine(`[augment] ♻ 开边沿整批识别重试：${d.reason}`);
-    this.stream?.recognize();
+    this.requestRecognition();
+  }
+
+  /**
+   * 发一条识别命令，并在**发出前**把它记进在案账（`pendingRecognitions`）。
+   *
+   * 账本只在两处动：这里登记；`onRecognized` 配对后销账。
+   * `only` 非空 = 单卡重随重识别（`origin: 'reroll'`，`only` 为 0 基卡号）；否则 =
+   * 开边沿/重试的整批识别（`origin: 'open'`）。
+   * 每笔请求生成唯一 `requestId` 并随命令下发；渲染端/回放源在报告里原样回传，
+   * `onRecognized` 据此区分同形状的新旧请求（旧幽灵 open 不会吃掉新面板的 open）。
+   * 流不存在时什么都不发也不记账（渲染端收不到命令，也就不会回报告）。
+   */
+  private requestRecognition(only?: readonly number[]): void {
+    const stream = this.stream;
+    if (!stream) return;
+    const indices = only !== undefined && only.length > 0 ? [...only] : [];
+    const request: PendingRecognition = {
+      requestId: `rq-${++this.requestSeq}`,
+      epoch: this.panelEpoch,
+      origin: indices.length > 0 ? 'reroll' : 'open',
+      only: indices,
+    };
+    this.pendingRecognitions.push(request);
+    stream.recognize({
+      ...(indices.length > 0 ? { only: indices } : {}),
+      requestId: request.requestId,
+    });
+  }
+
+  /**
+   * 记录一条被弃权的识别报告（`decideReportGate` 拒收）：进快照账本 + 一行可 grep 的日志。
+   *
+   * 不更新 lastFrameSize / currentCards / 基线 / 指纹 / recognizedRows / labelRows，
+   * 不碰标签推送器 —— 这条报告对状态机而言从未发生。
+   */
+  private noteDroppedRecognition(
+    rep: RecognizedReport,
+    origin: RecognizeOrigin,
+    refreshed: readonly number[],
+    reason: ReportDropReason,
+    detail: string,
+    request: PendingRecognition | null,
+  ): void {
+    const row: AugmentDroppedRecognitionRow = {
+      atMs: this.now() - this.startedAt,
+      origin,
+      reason,
+      detail,
+      ok: rep.ok,
+      tookMs: Number((rep.tookMs ?? 0).toFixed(1)),
+      refreshed: origin === 'reroll' ? [...refreshed] : [],
+      requestEpoch: request?.epoch ?? null,
+      currentEpoch: this.panelEpoch,
+    };
+    this.droppedRecognitionRows.push(row);
+    const kind = origin === 'reroll' ? '单卡重随重识别' : '全分辨率识别';
+    this.logLine(
+      `[augment] ⏭ 丢弃识别报告 [${reason}]（${reportDropReasonLabel(reason)}）：${kind} ` +
+        `${rep.ok ? '成功' : '未命中'}（${row.tookMs}ms）— ${detail}` +
+        `（请求面板 #${row.requestEpoch ?? '?'} / 当前面板 #${row.currentEpoch}，门控=${this.tracker.state}）`,
+    );
   }
 
   /**
@@ -1860,16 +2007,47 @@ export class AugmentController {
    * **随这一次推送一起消失**，其余两张不受影响，不存在"追加"或残留旧字母。
    */
   private onRecognized(raw: unknown): void {
-    // ⚠️ 收工之后绝不再画：识别是**异步**的（渲染端跑完才回传），而收工可能发生
-    // 在这期间（阶段变走 / 退出）。若不拦住，这一次回调会把标签推到已经换手的
-    // 画布上 —— 常驻覆盖层里就是"局内的字母盖在选人胜率标签上"。
-    if (!this.isRunning) return;
     // 形状与渲染端 `capture/worker.ts` 的 RecognizedReport 一致（类型直接引用它，
     // 免得两处各写一份必然漂移）
     const rep = raw as RecognizedReport;
     const cards: readonly RecognizedCard[] = rep.cards ?? [];
     // 旧渲染端不带 origin（回退成"开边沿整批"，行为与接线前一致）
     const origin: RecognizeOrigin = rep.origin ?? 'open';
+    const refreshedList = origin === 'reroll' ? (rep.refreshed ?? []) : [];
+    // 请求关联号（新渲染端/回放源原样回传；旧渲染端/旧录制没有）
+    const requestId =
+      typeof rep.requestId === 'string' && rep.requestId.length > 0 ? rep.requestId : undefined;
+    // ── 在案请求配对 + 弃权判定（见 `vision/augment-report-gate.ts`）────────────
+    // 识别是**异步**的：命令发出后面板可能先关、先重开，甚至链路先停。收工后绝不
+    // 再画（否则局内字母会盖到已换手的画布上）；面板关闭后才回来的报告也绝不能
+    // 把标签推回已关的面板；旧面板的迟到报告更不能被当成新面板的识别结果写进
+    // `currentCards` / 基线。配不上任何在案请求（重复回调 / 跨会话迟到）同样安全
+    // 弃权 —— 若只是"跳过不画"，账本里仍会留下 `stale-panel` / `panel-closed`
+    // 的机器可读记录与一行日志。
+    let matchIndex = -1;
+    if (this.isRunning) {
+      matchIndex = findPendingRecognition(this.pendingRecognitions, {
+        origin,
+        refreshed: refreshedList,
+        ...(requestId !== undefined ? { requestId } : {}),
+      });
+    }
+    const request = matchIndex >= 0 ? (this.pendingRecognitions[matchIndex] ?? null) : null;
+    const gate = decideReportGate({
+      running: this.isRunning,
+      panelOpen: this.tracker.state === 'open',
+      currentEpoch: this.panelEpoch,
+      request,
+    });
+    // 销账：命中第 i 笔时把 0..i 一并销掉 —— 排在它前面的只可能是回执永远不会来的
+    // 幽灵请求（窗口重建 / 销毁时命令被静默丢掉）。带 requestId 时命中的是在案的那一笔，
+    // 同形状的旧幽灵既不会被新报告吃掉，也不会吃掉新报告；旧幽灵的迟到报告带着旧号只
+    // 命中它自己（stale-panel），不会误销新请求。无号旧报告才退回形状 + FIFO 匹配。
+    this.pendingRecognitions = consumePendingRecognition(this.pendingRecognitions, matchIndex);
+    if (!gate.accept) {
+      this.noteDroppedRecognition(rep, origin, refreshedList, gate.reason, gate.detail, request);
+      return;
+    }
     // 帧尺寸：报告自带就更新，否则沿用上一次（失败报告不带，见字段注释）
     const frameSize = reportFrameSize(rep, this.lastFrameSize);
     if (frameSize) this.lastFrameSize = frameSize;
@@ -2047,28 +2225,8 @@ export class AugmentController {
     this.rowLock = row.rowLock;
     const rep = meta.rep;
 
-    // 1) 逐卡打印（含"为什么没画"与"选取率查不到"，真机只看日志就能判断）
-    const perCard: string[] = [];
-    for (const [i, c] of this.currentCards.entries()) {
-      const tier = lookupAugmentTier(this.tierTable, c.augmentId);
-      const pick = lookupAugmentPickRate(this.pickRateTable, c.augmentId);
-      const why =
-        c.augmentId === null
-          ? '认不准'
-          : this.championId === 0
-            ? '未认出本局英雄'
-            : '该英雄未收录这颗海克斯';
-      this.logLine(
-        `[augment] 标签：卡${i + 1} → ${tier ?? `不画（${why}）`}` +
-          (tier !== null
-            ? `（选取率 ${pick === null ? '查不到→那一行不画' : `${(pick * 100).toFixed(1)}%`}）`
-            : '') +
-          (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
-      );
-      perCard.push(`卡${i + 1}=${tier ?? '-'}`);
-    }
-
-    // 2) 换屏幕逻辑坐标（与 S2 同一套几何：截屏可能是显示器快照）
+    // 先算帧尺寸/几何，**再**逐卡判定：逐卡原因码、日志、快照 items[] 与"到底推没推"
+    // 必须来自同一组事实（`augmentWithholdReason`，见 vision/augment-withhold-reason.ts）。
     //
     // ⚠️ 尺寸取"本次报告的，否则上一次有效识别的"（reportFrameSize）：失败路径的报告
     //    不带 width/height，直接用 0 会让这一帧**整批**判成"算不出坐标" → 推
@@ -2077,6 +2235,52 @@ export class AugmentController {
     const width = frameSize?.width ?? 0;
     const height = frameSize?.height ?? 0;
     const geo = this.geo;
+    const championKnown = this.championId > 0;
+    const tierTableSize = this.tierTable.size;
+    const geometryReady = geo !== null;
+
+    // 1) 逐卡判定 + 打印（含机器可读的"为什么没画"与"选取率查不到"，真机只看日志就能判断）
+    const verdicts: {
+      readonly tier: string | null;
+      readonly pickRate: number | null;
+      readonly withholdReason: AugmentWithholdReason | null;
+    }[] = [];
+    for (const [i, c] of this.currentCards.entries()) {
+      const tier = lookupAugmentTier(this.tierTable, c.augmentId);
+      const pick = lookupAugmentPickRate(this.pickRateTable, c.augmentId);
+      const withholdReason = augmentWithholdReason({
+        augmentId: c.augmentId,
+        championKnown,
+        tierTableSize,
+        tier,
+        frameSize,
+        geometryReady,
+      });
+      verdicts.push({ tier, pickRate: pick, withholdReason });
+      if (withholdReason === null) {
+        this.logLine(
+          `[augment] 标签：卡${i + 1} → ${tier}` +
+            `（选取率 ${pick === null ? '查不到→那一行不画' : `${(pick * 100).toFixed(1)}%`}）` +
+            (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
+        );
+      } else {
+        // 档位查到了、只是缺帧尺寸/几何（`coordinates-unavailable`）→ 注明
+        // "字母有、只是算不出坐标"，与"没有可画内容"区分开（旧日志两种都只打
+        // "不画（…）"，分不出是哪一种）。
+        const note = tier !== null ? `（档位 ${tier} 已查出，缺屏幕坐标）` : '';
+        this.logLine(
+          `[augment] 标签：卡${i + 1} → 不画（${augmentWithholdReasonLabel(withholdReason)}）` +
+            `[${withholdReason}]${note}` +
+            (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
+        );
+      }
+    }
+    const perCard = this.currentCards.map((_, i) => {
+      const verdict = verdicts[i];
+      return `卡${i + 1}=${verdict?.withholdReason === null ? (verdict.tier ?? '-') : '-'}`;
+    });
+
+    // 2) 换屏幕逻辑坐标（与 S2 同一套几何：截屏可能是显示器快照）
     let screenLabels: ScreenAugmentTierLabel[] = [];
     if (labels.length > 0 && width > 0 && height > 0 && geo) {
       const { geo: captureGeo, kind, estimated } = makeScreenGeometry(
@@ -2100,7 +2304,13 @@ export class AugmentController {
             .join(' '),
       );
     } else if (labels.length > 0) {
-      this.warnLine('⚠ 识别报告没带帧尺寸（width/height）或几何未就绪 → 算不出屏幕坐标，本次不画');
+      const coordReason = verdicts.find((v) => v.tier !== null)?.withholdReason ?? null;
+      this.warnLine(
+        '⚠ 识别报告没带帧尺寸（width/height）或几何未就绪 → 算不出屏幕坐标，本次不画' +
+          (coordReason === null
+            ? ''
+            : `［${coordReason}：${augmentWithholdReasonLabel(coordReason)}］`),
+      );
     }
 
     // 3) 画（**整批替换**：没有标签时推 active=false → 清空，绝不残留上一次的字）
@@ -2167,16 +2377,23 @@ export class AugmentController {
             justLocked: !wasLocked,
           }
         : null,
-      items: this.currentCards.map((c, i) => ({
-        index: i + 1,
-        augmentId: c.augmentId,
-        name: c.name ?? null,
-        tier: lookupAugmentTier(this.tierTable, c.augmentId),
-        pickRate: lookupAugmentPickRate(this.pickRateTable, c.augmentId),
-        drawn: labels.some((l) => l.augmentId === c.augmentId),
-        rect: labels.find((l) => l.augmentId === c.augmentId)?.rect ?? null,
-        screen: screenLabels.find((s) => s.augmentId === c.augmentId) ?? null,
-      })),
+      items: this.currentCards.map((c, i) => {
+        const verdict = verdicts[i];
+        return {
+          index: i + 1,
+          augmentId: c.augmentId,
+          name: c.name ?? null,
+          tier: verdict?.tier ?? null,
+          pickRate: verdict?.pickRate ?? null,
+          // `drawn` = **屏幕上真的画了**：只有进了 `screenLabels` 且本次确实推送了
+          // 标签层（geo 存在）才算。与 `withholdReason === null` 一一对应。
+          drawn: geo !== null && screenLabels.some((s) => s.augmentId === c.augmentId),
+          // `null` = 本次真的推送了这张卡；否则是没画的机器可读原因（优先级见模块头）。
+          withholdReason: verdict?.withholdReason ?? null,
+          rect: labels.find((l) => l.augmentId === c.augmentId)?.rect ?? null,
+          screen: screenLabels.find((s) => s.augmentId === c.augmentId) ?? null,
+        };
+      }),
     });
   }
 
@@ -2292,7 +2509,7 @@ export class AugmentController {
       threshold: AUGMENT_REROLL_THRESHOLD,
       pollMs: REROLL_POLL_MS,
     });
-    this.stream?.recognize({ only: changed });
+    this.requestRecognition(changed);
   }
 
   /**
@@ -2314,7 +2531,7 @@ export class AugmentController {
       `[augment] ♻ 刷新后第一次没查出强度 → 用稳定帧再认一次（卡${only.map((i) => i + 1).join('/')}；` +
         '再失败才清那张卡的标签）',
     );
-    this.stream?.recognize({ only });
+    this.requestRecognition(only);
   }
 
   /* ------------------------------------------------------------------ */
@@ -2368,8 +2585,12 @@ export class AugmentController {
         if (this.deps.inMatch()) this.apiMisses++;
         if (this.apiMisses === API_MISS_LIMIT && !this.apiFallback) {
           this.apiFallback = true;
+          // 退回像素节流：从这里起由 cadence 策略接管采样间隔（handleReading 不再走
+          // API 分支）。先把 lastFrameAt 归到此刻，免得把 API 期间那一大段静默算进
+          // 第一帧的节流档位时长。
+          this.lastFrameAt = this.now();
           this.warnLine(
-            `⚠ API 连续 ${API_MISS_LIMIT} 次不可用（${client.lastError ?? '未知'}）→ 退回像素节流（本局仍然有效）`,
+            `⚠ API 连续 ${API_MISS_LIMIT} 次不可用（${client.lastError ?? '未知'}）→ 退回像素节流（本局仍然有效；此后按像素门控节流）`,
           );
           this.applyInterval(IDLE_MS, 'API 不可用 → 退回像素节流常态');
         }
