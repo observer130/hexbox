@@ -33,6 +33,7 @@ import type {
   Rect,
 } from '@hexbox/vision';
 
+import { handleNeuralOcrRequest } from '../ocr/neural-ocr.ts';
 import { resolvePreloadPath } from './label-overlay.ts';
 
 /**
@@ -144,8 +145,8 @@ export interface AugmentStreamDeps {
   /**
    * 神经网络 OCR：worker 裁好的名字带 → 名字（null = 认不准）。
    *
-   * 不传 / 抛错 = 不可用，worker 会回退模板匹配。实现在 main/neural-ocr 适配器里，
-   * 主进程这里只做 IPC 边界校验，不把模型加载写进这个类。
+   * 不传 / 抛错 = 不可用，worker 会回退模板匹配。实现在 ocr/neural-ocr 适配器里；
+   * 参数/返回形状/失败协议统一由该模块的 `handleNeuralOcrRequest` 校验。
    */
   readonly recognizeNames?: (
     bands: readonly GrayNameBand[],
@@ -197,15 +198,7 @@ export class AugmentStream {
     };
     this.onOcrInvoke = async (e, raw) => {
       if (!this.fromWorker(e)) return { ok: false, reason: '非采集窗口的 OCR 请求（已拒绝）' };
-      if (this.deps.recognizeNames === undefined) return { ok: false, reason: '神经网络 OCR 未启用' };
-      const bands = parseNameBands(raw);
-      if (bands === null) return { ok: false, reason: 'OCR 请求参数非法' };
-      try {
-        const matches = await this.deps.recognizeNames(bands);
-        return { ok: true, matches };
-      } catch (err) {
-        return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-      }
+      return handleNeuralOcrRequest(raw, this.deps.recognizeNames);
     };
   }
 
@@ -374,19 +367,4 @@ export class AugmentStream {
   get stats(): { readonly ready: boolean; readonly started: boolean; readonly frames: number } {
     return { ready: this.ready, started: this.started, frames: this.frameCount };
   }
-}
-
-/** 名字带 IPC 参数的最小校验（不信任渲染端字段类型）。 */
-function parseNameBands(raw: unknown): GrayNameBand[] | null {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) return null;
-  const out: GrayNameBand[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'object' || item === null) return null;
-    const o = item as { width?: unknown; height?: unknown; gray?: unknown };
-    if (typeof o.width !== 'number' || typeof o.height !== 'number') return null;
-    if (!(o.gray instanceof Uint8Array)) return null;
-    if (o.width <= 0 || o.height <= 0 || o.gray.length < o.width * o.height) return null;
-    out.push({ width: o.width, height: o.height, gray: o.gray });
-  }
-  return out;
 }
