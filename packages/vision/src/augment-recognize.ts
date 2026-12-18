@@ -80,6 +80,12 @@ export interface RecognizedReport {
    * 而不是随便一帧 —— 否则开面板动画或一次抖动就会被当成刷新。
    */
   readonly fingerprints: readonly (AugmentCardFingerprint | null)[];
+  /**
+   * 请求关联号：控制器发识别命令时随命令带上的唯一号，渲染端（worker / 回放源）
+   * 必须**原样回传**在每一份报告里（成功与失败）。控制器靠它把报告精确配回在案
+   * 请求；缺省（旧渲染端/旧录制）时只能退回 `{ origin, refreshed }` 形状匹配。
+   */
+  readonly requestId?: string;
 }
 
 /**

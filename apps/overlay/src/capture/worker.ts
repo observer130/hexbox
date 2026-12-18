@@ -586,7 +586,12 @@ async function readNeuralRerollNames(
  * 同步识别完全相同的时序（一次只跑一条）。
  */
 let recognizeQueue: Promise<void> = Promise.resolve();
-function enqueueRecognize(opts: { readonly only?: readonly number[] } = {}): void {
+interface RecognizeCommandOptions {
+  readonly only?: readonly number[];
+  /** 控制器生成的唯一请求关联号；本 worker 在对应报告（成功/失败）里原样回传。 */
+  readonly requestId?: string;
+}
+function enqueueRecognize(opts: RecognizeCommandOptions = {}): void {
   recognizeQueue = recognizeQueue
     .then(() => recognize(opts))
     .catch((err: unknown) => {
@@ -594,8 +599,12 @@ function enqueueRecognize(opts: { readonly only?: readonly number[] } = {}): voi
     });
 }
 
-async function recognize(opts: { readonly only?: readonly number[] } = {}): Promise<void> {
+async function recognize(opts: RecognizeCommandOptions = {}): Promise<void> {
   const only = opts.only && opts.only.length > 0 ? opts.only : null;
+  // 请求关联号：非空字符串才回传（旧主进程不带号 → 报告也不带号，控制器走形状兼容路径）。
+  const requestId =
+    typeof opts.requestId === 'string' && opts.requestId.length > 0 ? opts.requestId : undefined;
+  const requestEcho = requestId !== undefined ? { requestId } : {};
   // ⚠️ 触发原因由**调用方式**决定（带 `only` = 单卡重随）：失败路径也必须带上它，
   // 否则主进程会把"重随重认失败"当成"开边沿整批识别"，一张标签都不剩。
   const origin: RecognizeOrigin = only ? 'reroll' : 'open';
@@ -608,6 +617,7 @@ async function recognize(opts: { readonly only?: readonly number[] } = {}): Prom
       origin,
       ...(only ? { refreshed: [...only] } : {}),
       fingerprints: latestFingerprints,
+      ...requestEcho,
     });
   };
   if (!config || !video || video.videoWidth === 0) {
@@ -684,7 +694,7 @@ async function recognize(opts: { readonly only?: readonly number[] } = {}): Prom
       tookMs: performance.now() - t0,
     });
     for (const n of out.notes) log(n);
-    api?.recognized?.(out.report);
+    api?.recognized?.({ ...out.report, ...requestEcho });
     return;
   }
 
@@ -723,7 +733,7 @@ async function recognize(opts: { readonly only?: readonly number[] } = {}): Prom
   frozenRects = out.frozenRects;
   watchRects = out.watchRects;
   latestFingerprints = out.fingerprints;
-  api?.recognized?.(out.report);
+  api?.recognized?.({ ...out.report, ...requestEcho });
 }
 
 /**
@@ -853,8 +863,15 @@ api?.onCommand((cmd, cfg) => {
   else if (cmd === 'unwatch') unwatch();
   else if (cmd === 'recognize') {
     // 带 `only` = 面板停留期间的**单卡重随**重识别（只重认变化的那几张）
-    const only = (cfg as { only?: readonly number[] } | undefined)?.only;
-    enqueueRecognize(Array.isArray(only) && only.length > 0 ? { only } : {});
+    // `requestId` = 控制器的请求关联号（原样回传到报告里）。
+    const cmdCfg = cfg as { only?: readonly number[]; requestId?: unknown } | undefined;
+    const only = cmdCfg?.only;
+    const requestId =
+      typeof cmdCfg?.requestId === 'string' && cmdCfg.requestId.length > 0 ? cmdCfg.requestId : undefined;
+    enqueueRecognize({
+      ...(Array.isArray(only) && only.length > 0 ? { only } : {}),
+      ...(requestId !== undefined ? { requestId } : {}),
+    });
   } else if (cmd === 'cadence') {
     const ms = (cfg as { intervalMs?: number } | undefined)?.intervalMs;
     if (typeof ms === 'number') setCadence(ms);

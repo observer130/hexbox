@@ -72,6 +72,7 @@ import {
   type PanelDetection,
   type PanelPresence,
   type Rect,
+  type RecognizedReport,
   type VirtualClock,
 } from '@hexbox/vision';
 import type { ChampionIdentity } from '@hexbox/lcu';
@@ -570,8 +571,17 @@ export function createReplayCapture(
     return matches;
   };
 
-  const recognize = (o: { readonly only?: readonly number[] } = {}): void => {
+  const recognize = (
+    o: { readonly only?: readonly number[]; readonly requestId?: string } = {},
+  ): void => {
     const only = o.only && o.only.length > 0 ? o.only : null;
+    // 请求关联号：主进程随命令下发唯一号；回放源与线上 worker 一样在**每一份**报告
+    // （成功、失败、缺原生帧、过期）里原样回传，控制器据此精确配对在案请求。
+    const requestId =
+      typeof o.requestId === 'string' && o.requestId.length > 0 ? o.requestId : undefined;
+    const emit = (report: RecognizedReport): void => {
+      deps.deps.onRecognized(requestId !== undefined ? { ...report, requestId } : report);
+    };
     recognizeCount++;
     const atMs = clock.now();
     // ⚠️ 原生帧的选取见 `nativeForRecognize`：录制里的原生帧是**这次请求现场抓的**，
@@ -582,7 +592,7 @@ export function createReplayCapture(
     if (!ref) {
       // ⚠️ 明确报"缺原生帧"（而不是假装认不出）：报告里能据此区分
       //    "识别判据问题" 与 "会话没录到原生帧"。
-      deps.deps.onRecognized(
+      emit(
         only
           ? {
               ok: false,
@@ -613,7 +623,7 @@ export function createReplayCapture(
       const why =
         `回放：原生帧过期（旧 ${nativeAgeMs}ms > ${MAX_NATIVE_FRAME_AGE_MS}ms）` +
         (only ? '（单卡重随无法重认）' : '（整批识别无法重跑）');
-      deps.deps.onRecognized(
+      emit(
         only
           ? { ok: false, reason: why, cards: [], tookMs: 0, origin: 'reroll', refreshed: [...only], fingerprints: latestFingerprints }
           : { ok: false, reason: why, cards: [], tookMs: 0, origin: 'open', fingerprints: latestFingerprints },
@@ -622,7 +632,7 @@ export function createReplayCapture(
     }
     const native = store.bitmap(ref);
     if (!native) {
-      deps.deps.onRecognized({
+      emit({
         ok: false,
         reason: '回放：原生帧解码失败',
         cards: [],
@@ -648,7 +658,7 @@ export function createReplayCapture(
           tookMs: 0,
         });
         for (const n of out.notes) opts.onRecognizeNote?.(n);
-        deps.deps.onRecognized(out.report);
+        emit(out.report);
         return;
       }
       const out = recognizeOpen({
@@ -671,7 +681,7 @@ export function createReplayCapture(
       frozenRects = out.frozenRects;
       watchRects = out.watchRects;
       latestFingerprints = out.fingerprints;
-      deps.deps.onRecognized(out.report);
+      emit(out.report);
     };
 
     runRecognition();

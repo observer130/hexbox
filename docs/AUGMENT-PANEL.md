@@ -378,6 +378,10 @@ pnpm --filter @hexbox/overlay debug:augment
 > ⚠️ `apiFallback` 的配套修正：一旦连续 5 次拿不到 2999 而退回像素节流，
 > **就不能再让 API 控制开关**（否则两条策略互相抢：实测开局前 API 不可用 → 退回像素节流
 > → 之后 API 恢复又把间隔改成 0 → 面板期间一帧不取）。
+> 2026-12-18 补漏（§十九）：退回后 `handleReading()` 的 API 分支也必须让位给像素节流
+> —— 原先只改了 API 轮询的 `changed` 下发，`handleReading` 仍按 `triggerMode === 'api'`
+> 走 `apiCaptureInterval()`，而 API 不可用时它给 0（面板期间一帧不取），于是"退回像素节流"
+> 名存实亡。现在退回即走像素节流分支，并在退回时把 `lastFrameAt` 归零到此刻。
 
 | 17 | **指纹库按 `process.cwd()` 找 → pnpm 下 cwd 是包目录 → 库为空 → 识别全灭** | ❌ 2026-10-05 完整一局：门控抓到 **3/3** 次面板（`pending` 正确收敛到 `[15]`）、全分辨率取帧 3440×1440/45ms 也正常，但 **9 张卡全部"认不准"**。原因：`pnpm --filter … debug:augment` 把工作目录设成 `apps/overlay`，于是去找 `apps/overlay/data/augment-names.json`（不存在）→ 指纹库为空 → 每张卡都认不出（**不报错**，所以表现是"识别全灭"而不是崩）。`OUT_DIR` 早就有"向上回退"，只有这里漏了。修法：与主 overlay 同一套——**向上遍历、以 `data/dataset.json` 是否存在为准** |
 | 18 | 对局结束后程序不停（LCU 阶段读不到时的盲区）| ❌ 用户实测："打完游戏程序还在跑，只能手动 Ctrl+C"。跟随模式原本只靠 LCU `phase`；而非管理员终端**读不到 LCU 凭证**（见 `packages/lcu/src/detect.ts` 的策略 0 事故）→ `phase` 恒为 null → 永远不停。修法：LCU 不可读时用**游戏窗口是否还在**兜底（连续 3 次探不到窗口 = 对局结束）|
@@ -774,7 +778,8 @@ $env:HEXBOX_LABEL_OVERLAY_TEST='1'; pnpm dev:overlay
 3. 面板消失后的下一帧内字母消失（终端有 `🧹 清空强度标签：原因=面板关闭边沿（第 1 次）`；
    **每一次清空都有这样一行**，见 §十六 6）；
 4. `report.json` 的 `labels` 段（紧挨 `recognized`）逐卡给出
-   `tier` / `pickRate` / `rect`（截屏归一化）/ `screen`（屏幕逻辑坐标）/ `drawn`，
+   `tier` / `pickRate` / `rect`（截屏归一化）/ `screen`（屏幕逻辑坐标）/ `drawn` /
+   `withholdReason`（没画的机器可读原因，`null` = 本次真的进了屏幕推送；见 §十九），
    外加 `labels.preset`（本局用的档位与卡内占比）——
    **不截图也能判断"该画的画没画、位置对不对"**；
 5. `labels.championIdSource` 必须是 `activePlayer-raw` / `activePlayer-name` /
@@ -1447,7 +1452,8 @@ pwsh -NoProfile -File scripts/render-tier-letter-glyphs.ps1
   （每次的卡号、结构距离、阈值、轮询间隔）；
 - `labels.events[]`：每次（重）识别一条，`origin` = `open`（开边沿整批）/ `reroll`（单卡刷新），
   `refreshed` = 被重认的卡号，`tookMs` = **这次识别的耗时**，`items[]` 给出每张卡最终的
-  `tier` / `pickRate` / `drawn`，`rowBand` = **本帧用的整排基准**
+  `tier` / `pickRate` / `drawn` / `withholdReason`（`drawn === true` ⇔ `withholdReason === null`，
+  见 §十九），`rowBand` = **本帧用的整排基准**
   （`{ y, h, lockedAtMs, lockedCards, justLocked }`：一块面板里所有事件的 `y`/`h`
   必须逐位相同，`justLocked` 只在开边沿那一次为 true）。
 
@@ -2141,3 +2147,115 @@ node --experimental-strip-types scripts/replay-session.mts debug/sessions/202611
 ②单卡刷新的检出时刻比修复前早≈0.8s；③日志里不再出现
 "识别报告没带帧尺寸…本次不画"。真机复验清单见 `docs/VERIFY-P1.md` 的 B4。
 
+## 十九、P0 可观测性与纪律批次（2026-12-18：逐卡原因 + 报告门控 + apiFallback 零帧修复）
+
+本批**不改任何阈值**（面板判据、节流间隔、重随阈值、重试额度、`apiMisses` 上限全部原样），
+只补"机器可读的原因"和"迟到报告不许改状态"两条纪律；默认行为除 `apiFallback` 修复外不变。
+
+### 1. 逐卡「不画」的机器可读原因 `withholdReason`
+
+纯函数 `augmentWithholdReason()`（`packages/vision/src/augment-withhold-reason.ts`）按**短路顺序**
+返回一个原因码或 `null`（`null` = 这张卡真的进了屏幕推送）：
+
+| 顺序 | 原因码 | 含义 | 旧日志里对应的形态 |
+|---|---|---|---|
+| 1 | `card-unrecognized` | OCR 没认出这张卡（`augmentId === null`） | 不画（认不准） |
+| 2 | `champion-unknown` | 还没认出本局英雄（`championId === 0`） | 不画（未认出本局英雄） |
+| 3 | `tier-table-empty` | 英雄认出了但强度表为空（数据覆盖缺口，不是单卡缺失） | 旧代码并进"该英雄未收录这颗海克斯" |
+| 4 | `augment-not-in-table` | 强度表非空但查不到这颗海克斯 | 不画（该英雄未收录这颗海克斯） |
+| 5 | `coordinates-unavailable` | 本次报告与记忆里都没有有效帧尺寸（宽/高 > 0），或（防御性）采集几何未就绪 | 只有一条 ⚠"识别报告没带帧尺寸…本次不画"，快照里仍是 `drawn: true` |
+| — | `null` | 以上都不是 → **真的推送到屏幕** | `标签：卡N → S（选取率 …）` |
+
+互斥且穷尽：前 4 种 = "没有可画内容"，第 5 种 = "有内容但算不出屏幕坐标"，每条都有真实路径可达。
+第 5 种只设**一个**码（不把"缺帧尺寸"与"缺几何"拆成两类）：控制器在 `start()` 里必定先成功拿到
+采集几何才会创建采集流/接受任何识别报告（`geo` 在报告可达期间恒非 `null`，且 `resolveGeometry`
+的类型也不含 `null`），所以"缺几何"没有独立的真实路径；真实可达的是"报告没带 `width/height`、
+记忆里也没有上一次有效尺寸"（`RecognizedReport.width/height` 是可选字段，旧渲染端或部分回传就会缺，
+`reportFrameSize()` 为 `null`）。`geometryReady: false` 只是纯函数里的防御性合取，与缺帧尺寸同归
+`coordinates-unavailable`，保证"返回非 `null` ⇔ 没推这张卡"的不变式。
+接入点全部在 `AugmentController.drawTierLabels()` 的同一组事实（`currentCards` / `tierTable.size` /
+`championId` / `reportFrameSize(rep, lastFrameSize)` / `geo`）上：
+
+- **日志**：有内容时不变；不画时打 `[augment] 标签：卡N → 不画（<人读短语>）[<reason>]`（第 5 种再注明
+  `（档位 S 已查出，缺屏幕坐标）`）；`perCard`/`diag` 只在 `withholdReason === null` 时写档位字母；
+- **快照 / `report.json`**：`labels.events[].items[]` 新增 `withholdReason: string | null`（旧产物没有该字段）；
+- **`drawn` 语义收紧**：`drawn === true` ⇔ `withholdReason === null` ⇔ 这张卡进了 `screenLabels` 且本次确实
+  调用了 `labels.push`。旧代码 `drawn` 只看"在 `labels[]` 里有条目"，几何未就绪时也会是 `true`
+  （屏幕上一个字都没有）—— 这正是本批要消灭的假绿。`debug-augment.ts` 的终端小结与 notes 已同步改。
+
+### 2. 识别报告的弃权门控（迟到 / 无主 / 已关 / 已停）
+
+渲染端对识别命令是串行 FIFO；主进程现在在**发出命令前**把这次请求记进在案账
+（`pendingRecognitions: { requestId, epoch, origin, only }[]`，`epoch` = 面板代号，**每个开边沿 +1**，
+`requestId` = 控制器生命周期内唯一的 `rq-<n>`；`stop()` 清空，`resetSession()` 同时清账与归零代号）。
+`recognize` 命令携带 `{ only?, requestId }`，渲染端（`capture/worker.ts`）与回放源
+（`replay/session-replay.ts`）在**每一份**报告（成功 / 失败 / 缺原生帧 / 过期）里把 `requestId` 原样回传；
+`RecognizedReport.requestId` 是可选字段（旧渲染端 / 旧录制没有）。报告回来时 `onRecognized()`：
+
+1. 还在跑才按 `findPendingRecognition(pending, { origin, refreshed, requestId? })` 配对：
+   - 报告**带** `requestId` → **只按号**精确查找在案请求，不退回形状匹配（未知号 → 找不到）；
+   - 报告**不带**号（旧渲染端 / 旧录制）→ 退回 FIFO 形状匹配（`reroll` 要求 `refreshed` 与 `only`
+     逐项一致，`open` 只看 origin）；
+   命中的那条及其前面（`0..matchIndex`）被跳过的旧项一并销账（`consumePendingRecognition` 保留
+   `matchIndex+1` 之后的请求）；不在跑则直接配对失败；
+2. `decideReportGate({ running, panelOpen: tracker.state === 'open', currentEpoch, request })`
+   （`packages/vision/src/augment-report-gate.ts`）按优先级给出：
+
+| 顺序 | 原因码 | 条件 |
+|---|---|---|
+| 1 | `session-stopped` | 报告到达时链路已停（收工后的迟到回调；含旧令牌在途） |
+| 2 | `unattributed` | 找不到在案请求（重复回调 / 跨会话迟到） |
+| 3 | `panel-closed` | 请求在案，但门控此刻不在 `open`（关闭边沿已清标签） |
+| 4 | `stale-panel` | 请求的 `epoch` ≠ 当前 `epoch`（旧面板的报告在新面板打开后才回来） |
+
+3. 任一条命中 → **弃权**：不更新 `currentCards` / 帧尺寸 / 基线 / 指纹 / `recognizedRows` / `labelRows`，
+   不碰标签推送器，只在快照账本 `droppedRecognitionRows`（`snapshot().droppedRecognitions` /
+   `report.json.droppedRecognitions`）记一行 `{ atMs, origin, reason, detail, ok, tookMs, refreshed,
+   requestEpoch, currentEpoch }` 并打一行
+   `[augment] ⏭ 丢弃识别报告 [<reason>]（<短语>）：…`（可 grep）。
+
+正常路径（开边沿整批、重试整批、单卡重随、重随补认）全部走同一个 `requestRecognition()` 记账（取号、
+下发 `requestId`），不再有绕过账本的 `stream.recognize()` 直呼；回放也走同一份控制器，所以回放会同样记
+`droppedRecognitions`。
+
+**FIFO 销账（为什么不是只删命中的那条）**：识别命令串行回执，一笔报告配上第 i 条请求时，排在它前面的
+0..i-1 条已经被跳过 —— 它们的回执不会再来（典型：开边沿整批重试发出的 `open` 在窗口重建/销毁时被静默丢掉，
+成了幽灵；随后单卡重随的 `reroll` 报告按 FIFO 配到它后面的第 i 条）。旧写法只 `splice(i, 1)` 会把幽灵留在
+队头：下一块面板开边沿的合法 `open` 报告先配上幽灵 → `stale-panel` 弃权，新面板整批标签丢失，且之后每块面板
+都被队头旧请求错位吃掉。现在命中第 i 条就把 `0..i` 一并销账；`matchIndex < 0`（无归属）不动账本。
+回归见 `apps/overlay/src/main/augment-controller-status.test.ts`「账本 FIFO：幽灵 open …」与
+`packages/vision/src/augment-report-gate.test.ts` 的 `consumePendingRecognition` 用例。
+
+**为什么还要 `requestId`（同形状幽灵）**：形状 `{ origin, refreshed }` 分不清两次 `open`。反例：面板 #1 的
+整批识别命令被窗口销毁静默丢掉（幽灵 `open`，epoch 1 不回执）；面板 #1 关闭后重开 #2，又发出同形状的
+`open`（epoch 2）。只按形状配对时，新面板的合法报告会先命中队头旧幽灵 → `stale-panel` 被弃权、新请求还留在
+账上，新面板整批标签丢失（反过来旧幽灵的迟到报告也可能抢占新请求的归属）。带号后：新面板的合法报告只命中
+新请求（`accept`，`0..i` 一并清掉排在前面的幽灵），旧幽灵的迟到报告只归旧幽灵 → `stale-panel` 且只销掉它
+自己，新请求仍在案照常被接受；同号重复回调 → `unattributed`。不带号的旧渲染端 / 旧录制保留形状 + FIFO
+兼容路径（同形状幽灵在这种输入下无法区分，属已知限制）。回归见 `augment-controller-status.test.ts`
+「同形状幽灵（requestId）：幽灵 open(epoch1) 不抢新面板 open(epoch2)…」与 `augment-report-gate.test.ts`
+的「同形状幽灵：幽灵 open(epoch1) + 新面板 open(epoch2)…」「带 requestId 的未知号 → unattributed…」用例。
+
+### 3. `apiFallback` 后"退回像素节流"真正生效（原先整局零帧）
+
+触发链：`HEXBOX_AUGMENT_TRIGGER=api` → 连续 `API_MISS_LIMIT`（10）次 2999 不可用 → `apiFallback = true`
+→ API 轮询下发间隔改为 `!apiFallback && d.changed`，从此不再下发改间隔；但 `handleReading()`
+原先仍按 `triggerMode === 'api'` 走 `apiCaptureInterval()`，而 API 不可用时它给的是 **0**（面板期间
+一帧不取）→ 已退回像素节流却一张帧都不取。现在：
+
+- `handleReading()` 的 API 分支条件改为 `triggerMode === 'api' && !apiFallback`；退回后与 pixel 模式
+  共用同一套节流策略（`cadenceFor`：常态/探针/高频），面板开边沿照常整批识别；
+- 退回瞬间把 `lastFrameAt` 归到此刻（不把 API 期间的长静默算进第一档节流时长），告警文案注明
+  "此后按像素门控节流"。`apiCaptureInterval()` 本身不变（未退回时 API 分支仍按它给间隔）。
+
+### 4. 审计纪律（本批核对，未改动阈值）
+
+- **整行一致**：`drawTierLabels()` 仍一次算整排（`augmentTierLabelsLocked`：同一 `rowLock` 基准 +
+  同一组事实），整批 `push(active = screenLabels.length > 0)`；逐卡 `withholdReason` 与 `drawn` 来自
+  同一次调用里的 `verdicts` / `screenLabels`，不会出现"原因说画了、整批却没推"或反之。
+- **多帧弃权**：识别报告与请求按 `requestId` 精确配对（旧报告无号时退回 FIFO 形状配对，跳过形状不符的
+  幽灵请求但不乱序），命中时把排在前面被跳过的幽灵一并销账（`consumePendingRecognition`），配不上即
+  `unattributed`；
+  一连串迟到报告被逐条弃权并在账本留痕，绝不互相顶替、不会把旧面板的 `currentCards` 写进新面板。
+- **零取帧**：`api` 模式常态仍零帧（`apiTick` 只在死/升级窗口开截屏；关后探针仍默认关）；本次只修
+  `apiFallback` 后"退回却零帧"的死角，未放松 `apiCaptureInterval`、`trigger` 或任何采样阈值。
