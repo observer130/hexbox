@@ -754,12 +754,20 @@ export function createTencentRankingProvider(options: TencentOptions = {}): Rank
 
     async load(signal?: AbortSignal): Promise<RankingSnapshot> {
       let lastErr: unknown = null;
+      // 取消不是"上游没数据"：必须抛出去，不能落到下面的空快照。
+      // 空快照会被 sync 当成"这次没拿到榜单"并用旧榜回填后写盘（取消还改文件）。
+      const throwIfAborted = (): void => {
+        if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+      };
       for (const date of statDates) {
+        throwIfAborted();
         try {
           const [runeRaw, heroRaw] = await Promise.all([
             getFieldValue(`${runeUrl}?augmentid_level=255&dtstatdate=${date}`, signal),
             getFieldValue(`${heroUrl}?dtstatdate=${date}`, signal),
           ]);
+          // 请求在返回前已完成、但结果到达时用户已经取消 → 不采用这份数据。
+          throwIfAborted();
           const augments = parseAugmentRankList(runeRaw);
           const heroes = parseHeroRankList(heroRaw);
           if (augments.length === 0 && heroes.length === 0) {
@@ -776,9 +784,12 @@ export function createTencentRankingProvider(options: TencentOptions = {}): Rank
             heroes,
           };
         } catch (err) {
+          // fetchJsonWithRetry 对 AbortError 不重试；这里同样不许吞掉并换下一天。
+          if (signal?.aborted) throw err;
           lastErr = err;
         }
       }
+      throwIfAborted();
       // 所有日期均失败：返回空快照（诚实降级），不冒充数据。
       if (lastErr !== null) {
         console.warn(`[provider-tencent] 排行榜拉取失败: ${String(lastErr)}`);

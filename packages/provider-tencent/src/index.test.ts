@@ -258,6 +258,42 @@ test('排行榜 provider：上游报错时返回空快照而非抛出', async ()
   assert.equal(snap.heroes.length, 0);
 });
 
+test('排行榜 provider：取消时抛 AbortError，绝不返回可合并的空快照', async () => {
+  // 审查复现：取消后旧实现吞掉 AbortError 并 resolve 空快照，
+  // 调用方把它和旧榜合并 → 旧榜被原样回填写出且报告 ok=true。
+  const controller = new AbortController();
+  let requestStarted = 0;
+  const provider = createTencentRankingProvider({
+    statDate: '20260924',
+    retryDelayMs: 1,
+    fetchImpl: ((_input: RequestInfo | URL, init?: RequestInit) => {
+      requestStarted++;
+      return new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) {
+          reject(new Error('fetchJsonWithRetry 没有把 signal 传给 fetch'));
+          return;
+        }
+        if (signal.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        controller.abort(); // 请求刚发出用户就取消
+      });
+    }) as typeof fetch,
+  });
+
+  await assert.rejects(
+    () => provider.load(controller.signal),
+    (err: unknown) =>
+      typeof err === 'object' && err !== null && (err as { name?: string }).name === 'AbortError',
+    '取消必须冒泡 AbortError',
+  );
+  // 同一统计日会同时拉海克斯榜与英雄榜（两个请求），取消后：不重试、不试更早日期。
+  assert.equal(requestStarted, 2, '只发起同一日期的两次榜单请求，取消后不再重试/回退日期');
+});
+
 test('排行榜 provider：HTTP 失败后回退到更早日期', async () => {
   // 不能写死「T-1 = 某天」：候选窗口由真实当前日期生成，写死会让测试
   // 随日历漂移而失效（日期一过，首个候选日就不再是被 mock 失败的那天）。

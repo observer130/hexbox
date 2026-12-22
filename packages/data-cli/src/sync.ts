@@ -543,14 +543,15 @@ export function championIdKey(ids: readonly number[]): string {
 export function decideTemplatesRebuild(input: TemplateDecisionInput): TemplateDecision {
   if (input.force) return { rebuild: true, reason: '强制重建' };
   if (!input.hasExistingPack) return { rebuild: true, reason: '本地没有模板包' };
-  if (input.nextChampionIds.length === 0) return { rebuild: false, reason: '没有英雄列表' };
-  if (
-    championIdKey(input.previousChampionIds) !== championIdKey(input.nextChampionIds)
-  ) {
+  // 变体（60000+）没有独立头像、也不该为它们额外请求：比较与构建两侧都用同一口径。
+  const previousChampionIds = input.previousChampionIds.filter((id) => !isChampionVariant(id));
+  const nextChampionIds = input.nextChampionIds.filter((id) => !isChampionVariant(id));
+  if (nextChampionIds.length === 0) return { rebuild: false, reason: '没有英雄列表' };
+  if (championIdKey(previousChampionIds) !== championIdKey(nextChampionIds)) {
     return {
       rebuild: true,
       reason:
-        `英雄集合变化（${input.previousChampionIds.length} → ${input.nextChampionIds.length}）`,
+        `英雄集合变化（${previousChampionIds.length} → ${nextChampionIds.length}）`,
     };
   }
   return { rebuild: false, reason: '英雄集合未变' };
@@ -747,6 +748,8 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
     emit({ stage: 'static', label, done: i, total: staticTotal });
     try {
       const ds = await provider.load(signal);
+      // 取消后才返回的数据不再进入合并（它可能是最后一个到达的源，随后也不许落盘）。
+      if (aborted()) break;
       datasets.push(ds);
       emit({
         stage: 'static',
@@ -770,7 +773,10 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
   }
 
   let dataset: Dataset | null = null;
-  if (datasets.length > 0) {
+  if (aborted()) {
+    // 取消优先于合并/写盘：即使前面的源已经成功，也保留现有图鉴不动。
+    skipped.push({ stage: 'static', reason: '已取消，保留现有图鉴' });
+  } else if (datasets.length > 0) {
     const mergedStatic = mergeStaticDatasets(datasets, previousDataset);
     dataset = mergedStatic.dataset;
     if (datasetHasContent(dataset)) {
@@ -822,7 +828,11 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
       const label = provider.info.displayName;
       emit({ stage: 'rankings', label, done: i, total: rankingTotal });
       try {
-        snapshot = await provider.load(signal);
+        const loaded = await provider.load(signal);
+        // provider 在取消后仍可能 resolve（旧实现会返回空快照）：结果同样不许采用，
+        // 否则 mergeRankingSnapshot 会把旧榜回填后当作"新数据"写一次盘。
+        if (aborted()) break;
+        snapshot = loaded;
         emit({
           stage: 'rankings',
           label,
@@ -844,7 +854,9 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
         snapshot = null;
       }
     }
-    if (snapshot) {
+    if (aborted()) {
+      skipped.push({ stage: 'rankings', reason: '已取消，保留现有榜单' });
+    } else if (snapshot) {
       // 逐列表回退：两张榜来自两个独立接口，一边失败不许删掉另一边。
       const mergedRanking = mergeRankingSnapshot(snapshot, previousRankings);
       const next = mergedRanking.snapshot;
@@ -873,7 +885,7 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
       } else {
         skipped.push({
           stage: 'rankings',
-          reason: aborted() ? '已取消' : '上游无数据（维护中或未更新），保留现有榜单',
+          reason: '上游无数据（维护中或未更新），保留现有榜单',
         });
       }
     } else {
@@ -969,12 +981,15 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
       skipped.push({ stage: 'templates', reason: decision.reason });
     } else {
       emit({ stage: 'templates', label: '头像模板', done: 0, total: championIds.length });
-      const champions: TemplateChampion[] = (effectiveDataset?.champions ?? []).map((c) => ({
-        id: c.id,
-        name: c.name,
-        alias: c.alias,
-        iconPath: c.iconPath,
-      }));
+      // 只拉真实英雄头像：变体没有独立模板，给它们发请求只会多打 60000+ 的 404。
+      const champions: TemplateChampion[] = (effectiveDataset?.champions ?? [])
+        .filter((c) => !isChampionVariant(c.id))
+        .map((c) => ({
+          id: c.id,
+          name: c.name,
+          alias: c.alias,
+          iconPath: c.iconPath,
+        }));
       const build = options.buildTemplates ?? fetchTemplates;
       try {
         const pack = await build(champions, { signal });
@@ -1014,7 +1029,8 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
   }
 
   return report({
-    ok: wrote.length > 0,
+    // 取消不是成功：即使取消前已有阶段写盘，报告也不能是 ok（否则首启节流会误记成功）。
+    ok: wrote.length > 0 && !aborted(),
     aborted: aborted(),
     wrote,
     failures,
