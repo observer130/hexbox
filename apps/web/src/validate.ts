@@ -77,6 +77,18 @@ function requireArray(record: Record<string, unknown>, key: string, field: strin
   if (!Array.isArray(record[key])) throw incompatible(field);
 }
 
+/** 断言字段是只含有限数字的数组（`bestHeroes` 这类逐项渲染的 id 列表）。 */
+function requireNumberArray(record: Record<string, unknown>, key: string, field: string): void {
+  const value = record[key];
+  if (!Array.isArray(value)) throw incompatible(field);
+  for (let i = 0; i < value.length; i++) {
+    const item: unknown = value[i];
+    if (typeof item !== 'number' || !Number.isFinite(item)) {
+      throw incompatible(`${field}[${i}]`);
+    }
+  }
+}
+
 /**
  * 数据文件版本：来自**更新版本** hexbox 的文件明确拒绝（提示升级），
  * 不让页面在未知格式上"尽力渲染"。缺省（旧文件）按 1 处理，字段校验兜底。
@@ -150,9 +162,11 @@ export function parseDataset(value: unknown): Dataset {
 /**
  * 校验 `data/rankings.json`（官方排行榜产物）的必需形状。
  *
- * 必需字段：`meta.dataDate` 字符串 + `augments` / `heroes` 数组。
- * 排行榜是独立容错的（`useDataset` 的 `rankingsError`）：失败只影响榜单区，
- * 不阻塞图鉴。
+ * 必需字段：`meta.dataDate` / `meta.fetchedAt` 字符串 + `augments` / `heroes` 数组
+ * + 条目里 `RankView` 实际读取的全部字段。`RankingSnapshot` 的这些字段没有可空项
+ * （`meta.schemaVersion` 可选，由 {@link requireSupportedSchema} 单独处理），因此
+ * 缺字段或类型不对一律按不兼容拒绝。排行榜是独立容错的（`useDataset` 的
+ * `rankingsError`）：失败只影响榜单区，不阻塞图鉴。
  *
  * @throws Error 形状不兼容（消息含 {@link INCOMPATIBLE_DATA_MESSAGE} 与字段名）
  */
@@ -160,6 +174,7 @@ export function parseRankings(value: unknown): RankingSnapshot {
   const root = requireRecord(value, '根对象');
   const meta = requireRecord(root.meta, 'meta');
   requireString(meta, 'dataDate', 'meta.dataDate');
+  requireString(meta, 'fetchedAt', 'meta.fetchedAt');
   requireSupportedSchema(meta);
   const augmentRows = requireObjectArray(root, 'augments', 'augments');
   const heroRows = requireObjectArray(root, 'heroes', 'heroes');
@@ -168,11 +183,22 @@ export function parseRankings(value: unknown): RankingSnapshot {
     requireNumber(a, 'id', `${field}.id`);
     requireNumber(a, 'winRate', `${field}.winRate`);
     requireNumber(a, 'pickRate', `${field}.pickRate`);
+    requireNumber(a, 'winRank', `${field}.winRank`);
+    requireNumber(a, 'winRankChange', `${field}.winRankChange`);
+    requireNumber(a, 'pickRank', `${field}.pickRank`);
+    requireNumber(a, 'pickRankChange', `${field}.pickRankChange`);
+    requireNumberArray(a, 'bestHeroes', `${field}.bestHeroes`);
   });
   eachEntry(heroRows, 'heroes', (h, field) => {
     requireNumber(h, 'championId', `${field}.championId`);
     requireNumber(h, 'winRate', `${field}.winRate`);
     requireNumber(h, 'pickRate', `${field}.pickRate`);
+    requireNumber(h, 'rank', `${field}.rank`);
+    requireNumber(h, 'rankChange', `${field}.rankChange`);
+    requireNumber(h, 'avgDeathTime', `${field}.avgDeathTime`);
+    requireNumber(h, 'avgParticipationRate', `${field}.avgParticipationRate`);
+    requireNumber(h, 'avgDamageRatio', `${field}.avgDamageRatio`);
+    requireNumber(h, 'avgTankRatio', `${field}.avgTankRatio`);
   });
 
   return value as RankingSnapshot;
