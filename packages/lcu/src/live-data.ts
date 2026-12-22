@@ -17,6 +17,7 @@
  * 不设 `NODE_TLS_REJECT_UNAUTHORIZED` 全局开关 —— 全局关校验是 AGENTS.md 记过的坑。
  */
 
+import type { ClientRequest, IncomingMessage } from 'node:http';
 import { request } from 'node:https';
 
 /**
@@ -142,30 +143,111 @@ export function parseLiveChampionNames(payload: unknown): LiveChampionNames | nu
 }
 
 /** 单次 GET（只对本请求跳过自签校验）。 */
-function httpsGetJson(url: string, timeoutMs: number): Promise<unknown> {
+export function httpsGetJson(url: string, timeoutMs: number): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const req = request(
+    const chunks: Buffer[] = [];
+    let req: ClientRequest | undefined;
+    let res: IncomingMessage | undefined;
+    let settled = false;
+
+    const detachResponse = () => {
+      if (!res) return;
+      res.off('data', onData);
+      res.off('end', onEnd);
+      res.off('error', onResError);
+      res.off('aborted', onAborted);
+      res.off('close', onResClose);
+    };
+
+    const detachRequest = () => {
+      if (!req) return;
+      req.off('timeout', onTimeout);
+      req.off('error', onReqError);
+      req.off('close', onReqClose);
+    };
+
+    const cleanup = () => {
+      detachResponse();
+      detachRequest();
+    };
+
+    // 先销毁两端再 reject；error 监听器保留到 close 时统一清理，
+    // 避免 destroy 之后异步到达的 socket error 变成未捕获异常。
+    const abort = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      res?.destroy();
+      req?.destroy();
+      reject(err);
+    };
+
+    function onTimeout() {
+      abort(new Error('超时'));
+    }
+
+    function onReqError(err: Error) {
+      abort(err);
+    }
+
+    function onReqClose() {
+      if (!settled) {
+        abort(new Error('响应中断：连接在响应完成前关闭'));
+        return;
+      }
+      cleanup();
+    }
+
+    function onResError(err: Error) {
+      abort(err);
+    }
+
+    function onAborted() {
+      abort(new Error('响应中断：连接在响应完成前关闭'));
+    }
+
+    function onResClose() {
+      if (!settled) {
+        abort(new Error('响应中断：连接在响应完成前关闭'));
+        return;
+      }
+      cleanup();
+    }
+
+    function onData(chunk: Buffer) {
+      if (!settled) chunks.push(chunk);
+    }
+
+    function onEnd() {
+      if (settled) return;
+      settled = true;
+      const body = Buffer.concat(chunks).toString('utf8');
+      cleanup();
+      try {
+        resolve(JSON.parse(body));
+      } catch (e) {
+        reject(new Error(`JSON 解析失败：${e instanceof Error ? e.message : String(e)}`));
+      }
+    }
+
+    req = request(
       url,
       { method: 'GET', rejectUnauthorized: false, timeout: timeoutMs },
-      (res) => {
-        if (res.statusCode !== 200) {
-          res.resume();
-          reject(new Error(`HTTP ${res.statusCode}`));
+      (incoming) => {
+        res = incoming;
+        incoming.on('data', onData);
+        incoming.on('end', onEnd);
+        incoming.on('error', onResError);
+        incoming.on('aborted', onAborted);
+        incoming.on('close', onResClose);
+        if (incoming.statusCode !== 200) {
+          abort(new Error(`HTTP ${incoming.statusCode}`));
           return;
         }
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => {
-          try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-          } catch (e) {
-            reject(new Error(`JSON 解析失败：${e instanceof Error ? e.message : String(e)}`));
-          }
-        });
       },
     );
-    req.on('timeout', () => req.destroy(new Error('超时')));
-    req.on('error', reject);
+    req.on('timeout', onTimeout);
+    req.on('error', onReqError);
+    req.on('close', onReqClose);
     req.end();
   });
 }

@@ -6,9 +6,17 @@
  */
 
 import assert from 'node:assert/strict';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import type { AddressInfo, Socket } from 'node:net';
 import { test } from 'node:test';
 
-import { createLiveDataClient, parseLiveChampionNames, parseLivePlayerState } from './live-data.ts';
+import {
+  createLiveDataClient,
+  httpsGetJson,
+  parseLiveChampionNames,
+  parseLivePlayerState,
+} from './live-data.ts';
 
 /** 真机报文的裁剪版（保留触发状态机要用的字段）。 */
 function payload(over: Record<string, unknown> = {}): unknown {
@@ -183,4 +191,199 @@ test('客户端：请求的 URL 指向 allgamedata（一次拿全量）', async 
   });
   await client.getPlayerState();
   assert.equal(seen, 'https://127.0.0.1:2999/liveclientdata/allgamedata');
+});
+
+/* ------------------------------------------------------------------ */
+/* 默认 httpsGetJson（本地 TLS 服务；自签证书仅用于测试）                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 测试专用自签证书（ECDSA P-256，CN/SAN=127.0.0.1，口令 `hexbox-test-only`）。
+ * 只在本文件的本地回环 TLS 服务里使用，不是任何真实环境凭据。
+ */
+const TEST_PFX = Buffer.from(
+  [
+    'MIIDtwIBAzCCA3MGCSqGSIb3DQEHAaCCA2QEggNgMIIDXDCCAW0GCSqGSIb3DQEHAaCCAV4EggFaMIIBVjCCAVIGCyqGSIb3DQEM',
+    'CgECoIHMMIHJMBwGCiqGSIb3DQEMAQMwDgQIfRItN2lSPv8CAgfQBIGoq1xuMZjfRV7BXchSoZo2n5GKIbdn5I+vQ9ewwssXR+xr',
+    'zbTjcvwdDUsamFaQPhK21WKC6v9GP/sIWtEmSKUvPmJoQ6bLfb6h2WOUsU+fjHroNVLTJuNyqC/4XvhbLjwHST/6SZd9LPqZ5vEw',
+    'vFj6ndrVVQPiGGn15Ti4bgBNvnHQK0ZtrZ/j4Wko7AtiQSGQaDo0xlOgbl7B5vvrFJc8gBqEIgAg9zkSMXQwEwYJKoZIhvcNAQkV',
+    'MQYEBAEAAAAwXQYJKwYBBAGCNxEBMVAeTgBNAGkAYwByAG8AcwBvAGYAdAAgAFMAbwBmAHQAdwBhAHIAZQAgAEsAZQB5ACAAUwB0',
+    'AG8AcgBhAGcAZQAgAFAAcgBvAHYAaQBkAGUAcjCCAecGCSqGSIb3DQEHBqCCAdgwggHUAgEAMIIBzQYJKoZIhvcNAQcBMBwGCiqG',
+    'SIb3DQEMAQMwDgQIifqKQqYXossCAgfQgIIBoACOMDWcwtHqeZP68nUofvXddX+mn8ZtMo9A7NHi8nwVD6ZUacDIgSixaJkaCYZR',
+    'vXQInfPkKZo9WepN9lARLYwD4PgSckMdaj2BRzeP0DVRtBBY4hmD0ztCj5juQyzKe9eBzkdFL6pZahVw34293yEvlSPU5NXZf1Rg',
+    '8TqTGbyOBCJjxAPdhTx3Y7XMJnBi+EL9tkfhkiifxX9C8C6wIKZOd7YL0R65poeACVNZ7xk7ciK6wx//hht6S23Wjls28jrkV+yp',
+    'io/Lzy9PDtkRgANnYPumkHy+N8dKiOTa3BfBw1sMZfpFd/6faY1b66Ve5YqKQNuPHjDOVyTgs/oZfg1xADR+NVSQvaZhVEfCc1uk',
+    'WiFLiFkXfDbe+FXWnaI+osPt5IOB2tLuoPfReY0u4PfhnqhTOjTE7rzN3E9Ct3a1W8ahjytQYvUauOQkOkWikhy3/7o1aQmJCrxd',
+    'wxNveOX+HdsftJnGvvtAC4T4HtHnYxuss9MUScuOOCbfgdy3FxnvqHenstzumdaD3Kt87nMt8usf5LnFF+JAijczPsJDMDswHzAH',
+    'BgUrDgMCGgQUxIWZhbakMSUNkrH1xvdBs8WqJVMEFL39bMWjOnmuAj2Btdt6ZFJln/BMAgIH0A==',
+  ].join(''),
+  'base64',
+);
+const TEST_PFX_PASSPHRASE = 'hexbox-test-only';
+
+interface TestServer {
+  readonly baseUrl: string;
+  readonly sockets: Set<Socket>;
+  close(): Promise<void>;
+}
+
+async function startHttpsServer(
+  onRequest: (req: IncomingMessage, res: ServerResponse) => void,
+): Promise<TestServer> {
+  const sockets = new Set<Socket>();
+  const server: Server = createHttpsServer(
+    { pfx: TEST_PFX, passphrase: TEST_PFX_PASSPHRASE },
+    (req, res) => onRequest(req, res),
+  );
+  server.on('connection', (socket: Socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseUrl: `https://127.0.0.1:${port}`,
+    sockets,
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function rejectionWithin(promise: Promise<unknown>, ms: number): Promise<Error> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    promise.then(
+      () => ({ kind: 'resolved' as const }),
+      (error: unknown) => ({ kind: 'rejected' as const, error }),
+    ),
+    new Promise<{ kind: 'timeout' }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), ms);
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
+  if (outcome.kind === 'timeout') throw new Error(`超过 ${ms}ms 仍未 settle`);
+  assert.equal(outcome.kind, 'rejected', '预期 reject，但 promise resolve 了');
+  assert.ok(outcome.error instanceof Error, 'reject 原因应为 Error');
+  return outcome.error;
+}
+
+async function settlementWithin<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`超过 ${ms}ms 仍未 settle`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function waitForNoSockets(sockets: Set<Socket>, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (sockets.size === 0) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return sockets.size === 0;
+}
+
+test('httpsGetJson：200 JSON 正常解析（保留 TLS/JSON 行为）', async () => {
+  const body = JSON.stringify(payload({ me: { level: 12 } }));
+  const srv = await startHttpsServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(body);
+  });
+  try {
+    const parsed = await httpsGetJson(`${srv.baseUrl}/liveclientdata/allgamedata`, 1000);
+    assert.equal(parseLivePlayerState(parsed)?.level, 12);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('httpsGetJson：200 响应头/部分 body 后 socket 被销毁 → 限时 reject', async () => {
+  const srv = await startHttpsServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '200' });
+    res.write('{"activePlayer":{"level":3', () => {
+      // 让响应头与部分 body 先到达客户端，再模拟客户端退出/重启导致的中断。
+      setTimeout(() => res.socket?.destroy(), 20);
+    });
+  });
+  try {
+    const started = Date.now();
+    const err = await rejectionWithin(
+      httpsGetJson(`${srv.baseUrl}/liveclientdata/allgamedata`, 5000),
+      1500,
+    );
+    assert.match(err.message, /响应中断|aborted|ECONNRESET|socket hang up/i);
+    assert.ok(Date.now() - started < 1500);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('httpsGetJson：200 响应头后停滞 → 按 timeoutMs reject 并断开 socket', async () => {
+  const srv = await startHttpsServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '200' });
+    res.write('{"activePlayer":');
+  });
+  try {
+    const err = await rejectionWithin(
+      httpsGetJson(`${srv.baseUrl}/liveclientdata/allgamedata`, 150),
+      1500,
+    );
+    assert.match(err.message, /超时/);
+    assert.ok(
+      await waitForNoSockets(srv.sockets, 1000),
+      '超时后客户端应销毁连接（服务端 socket 关闭）',
+    );
+  } finally {
+    await srv.close();
+  }
+});
+
+test('httpsGetJson：非 200 仍按 HTTP 状态码 reject', async () => {
+  const srv = await startHttpsServer((_req, res) => {
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end('{"error":"unavailable"}');
+  });
+  try {
+    const err = await rejectionWithin(
+      httpsGetJson(`${srv.baseUrl}/liveclientdata/allgamedata`, 1000),
+      1500,
+    );
+    assert.equal(err.message, 'HTTP 503');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('客户端：截断响应时 getPlayerState / getChampionNames 均限时返回 null 并记录原因', async () => {
+  const srv = await startHttpsServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '200' });
+    res.write('{"activePlayer":{"level":3', () => {
+      setTimeout(() => res.socket?.destroy(), 20);
+    });
+  });
+  try {
+    for (const method of ['getPlayerState', 'getChampionNames'] as const) {
+      const client = createLiveDataClient({ baseUrl: srv.baseUrl, timeoutMs: 5000 });
+      const started = Date.now();
+      const result = await settlementWithin<unknown>(client[method](), 1500);
+      assert.equal(result, null, `${method} 应把请求失败归一化为 null`);
+      assert.match(client.lastError ?? '', /响应中断|aborted|ECONNRESET|socket hang up/i);
+      assert.ok(Date.now() - started < 1500, `${method} 不应挂到超时`);
+    }
+  } finally {
+    await srv.close();
+  }
 });
