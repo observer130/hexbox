@@ -373,6 +373,50 @@ test('truth 匹配口径：id+name 严格、只给 name / 只给 id 各按所给
   assert.equal(s.correct, 1);
 });
 
+test('truth 匹配口径：只返回 name 的单字段卡不因 augmentId=null 被误计为 misread', () => {
+  const report = evaluateOcrEvents({
+    events: [event({
+      atMs: 1,
+      cards: [
+        // 真值同时给 id 与 name；报告只返回匹配的 name 仍是正确。
+        card({ index: 0, name: '真实名', score: 0.8, margin: 0.2 }),
+        // 真值只给 name；候选 id=null 不参与比较。
+        card({ index: 1, name: '仅名真值', score: 0.6, margin: 0.02 }),
+        // 真值只给 id（name=null）；候选多给出的 name 不参与比较。
+        card({ index: 2, augmentId: 7, name: '真名' }),
+        // 候选给出的 name 与真值不一致才是 misread。
+        card({ index: 3, name: '错名' }),
+      ],
+    })],
+    truth: {
+      schemaVersion: 1,
+      session: null,
+      events: [truthEvent(1, [
+        { index: 0, augmentId: 7, name: '真实名' },
+        { index: 1, augmentId: null, name: '仅名真值' },
+        { index: 2, augmentId: 7, name: null },
+        { index: 3, augmentId: null, name: '真名' },
+      ])],
+    },
+  });
+  const s = report.summary;
+  assert.equal(s.cards, 4);
+  assert.equal(s.named, 4);
+  assert.equal(s.labeled, 4);
+  assert.equal(s.correct, 3);
+  assert.equal(s.misread, 1);
+  assert.equal(s.abstainedWithTruth, 0);
+  assert.equal(s.highConfidenceNamed, 1);
+  assert.equal(s.highConfidenceLabeled, 1);
+  assert.equal(s.highConfidenceMisread, 0);
+  assert.equal(s.coverage, 1);
+  assert.equal(s.accuracyOnDecided, 3 / 4);
+  assert.equal(s.accuracyOnAllLabeled, 3 / 4);
+  assert.equal(s.misreadRateOnDecided, 1 / 4);
+  assert.equal(s.highConfidenceMisreadRate, 0);
+  assert.equal(report.labeling.mode, 'labeled');
+});
+
 test('高置信门槛是审计策略：分数量纲、边界、缺失 margin', () => {
   assert.equal(engineLikeForScore(0.55), 'template-like');
   assert.equal(engineLikeForScore(0), 'neural-like');

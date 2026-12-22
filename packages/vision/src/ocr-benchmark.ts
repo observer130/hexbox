@@ -565,7 +565,7 @@ export interface EvaluateOptions {
 }
 
 const TRUTH_MATCH_RULE =
-  'truth 同时给 augmentId 与 name 时要求两者都完全相等；只给其一时按给出的字段；空串/空名称不算命名。';
+  '至少一个非空字段才算命名；所有非空字段都与 truth 的对应非空字段完全相等，truth 为 null（或未给）的字段不比较；空串/空名称不算命名。';
 const FAILURE_NOTE =
   'Cards 里 name=null 时报告不保留被拒的原始分数/阈值原因，故弃读只按卡位统计；只能对 ok=false 的事件原因分层。';
 
@@ -673,9 +673,11 @@ export function evaluateOcrEvents(options: EvaluateOptions): OcrBenchmarkReport 
           return false;
         }
         if (high) acc.highConfidenceLabeled++;
-        const correct = card.augmentId !== null && card.name !== null
-          && (asTruth.augmentId === null || card.augmentId === asTruth.augmentId)
-          && (asTruth.name === null || card.name === asTruth.name);
+        const hasId = card.augmentId !== null;
+        const hasName = card.name !== null;
+        const correct = (hasId || hasName)
+          && (!hasId || asTruth.augmentId === null || card.augmentId === asTruth.augmentId)
+          && (!hasName || asTruth.name === null || card.name === asTruth.name);
         if (correct) acc.correct++;
         else {
           acc.misread++;
