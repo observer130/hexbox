@@ -465,11 +465,118 @@ function tick(): void {
  *     （面板存续期间卡片不动，本帧检测出来的那个是翻牌动画中间帧），指纹也沿用
  *     同一组冻结取样矩形 —— 这正是 `augment-reroll.ts` 阈值标定的前提。
  */
+/** 连续瞬时失败达到上限后熔断到下一个生命周期边界，避免每帧都等一次超时。 */
+export const NEURAL_OCR_MAX_CONSECUTIVE_FAILURES = 3;
+/** 第 N 次连续失败后的重试等待呈指数增长（1s → 2s → …），封顶避免冷却过久。 */
+export const NEURAL_OCR_BASE_COOLDOWN_MS = 1_000;
+export const NEURAL_OCR_MAX_COOLDOWN_MS = 10_000;
+
+export interface NeuralOcrRetryOptions {
+  readonly maxConsecutiveFailures?: number;
+  readonly baseCooldownMs?: number;
+  readonly maxCooldownMs?: number;
+}
+
+export interface NeuralOcrAttempt {
+  readonly generation: number;
+}
+
+export type NeuralOcrRetryBlock =
+  | { readonly kind: 'cooldown'; readonly remainingMs: number }
+  | { readonly kind: 'disabled' };
+
+export type NeuralOcrFailureOutcome =
+  | { readonly kind: 'cooldown'; readonly consecutiveFailures: number; readonly cooldownMs: number }
+  | { readonly kind: 'circuit-open'; readonly consecutiveFailures: number }
+  | { readonly kind: 'ignored' };
+
+export interface NeuralOcrRetryGate {
+  /** 当前是否允许发起一次推理；冷却中/已熔断返回 null，且不消耗重试次数。 */
+  tryBegin(nowMs: number): NeuralOcrAttempt | null;
+  /** 当前被阻止的原因（诊断/测试）；可尝试时返回 null。 */
+  retryBlock(nowMs: number): NeuralOcrRetryBlock | null;
+  /** 推理成功：清零连续失败与冷却。reset 之后才返回的旧请求不会改新状态。 */
+  recordSuccess(attempt: NeuralOcrAttempt): boolean;
+  /** 推理超时/异常/坏回执：退避重试，连续失败达上限则熔断到 reset。 */
+  recordFailure(attempt: NeuralOcrAttempt, nowMs: number): NeuralOcrFailureOutcome;
+  /** 新会话、停止或面板关闭：清空失败计数/熔断/冷却，并作废所有在途回执。 */
+  reset(): void;
+}
+
+function positiveIntOr(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : fallback;
+}
+
+function nonNegativeMsOr(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
 /**
- * 神经网络 OCR 的**回退开关**：第一次 IPC 失败就整局不再尝试（避免每次识别都等一次超时）。
- * 模板匹配仍然保留，所以模型/打包出问题时只是"回到旧行为"，不会一张标签都没有。
+ * 神经网络 OCR 的**有界重试/熔断器**（纯状态机，不依赖 Electron）。
+ *
+ * 超时与 IPC 异常通常只是冷启动/瞬时拥堵：一次失败不能把整局永久降级。
+ * 但也不允许每帧都重复等一次超时——失败后指数冷却，连续失败达到上限才在本面板熔断；
+ * `reset()` 在 start/stop/unwatch 生命周期边界重新给预算。generation 保证 reset 前
+ * 发出的在途推理即使迟到返回，也不会把旧失败记到新面板上。
  */
-let neuralDisabled = false;
+export function createNeuralOcrRetryGate(options: NeuralOcrRetryOptions = {}): NeuralOcrRetryGate {
+  const maxFailures = positiveIntOr(options.maxConsecutiveFailures, NEURAL_OCR_MAX_CONSECUTIVE_FAILURES);
+  const baseCooldownMs = nonNegativeMsOr(options.baseCooldownMs, NEURAL_OCR_BASE_COOLDOWN_MS);
+  const maxCooldownMs = Math.max(
+    baseCooldownMs,
+    nonNegativeMsOr(options.maxCooldownMs, NEURAL_OCR_MAX_COOLDOWN_MS),
+  );
+  let generation = 0;
+  let consecutiveFailures = 0;
+  let disabled = false;
+  let notBeforeMs = Number.NEGATIVE_INFINITY;
+
+  const retryBlock = (nowMs: number): NeuralOcrRetryBlock | null => {
+    if (disabled) return { kind: 'disabled' };
+    if (nowMs < notBeforeMs) return { kind: 'cooldown', remainingMs: notBeforeMs - nowMs };
+    return null;
+  };
+
+  return {
+    tryBegin(nowMs: number): NeuralOcrAttempt | null {
+      if (retryBlock(nowMs) !== null) return null;
+      return { generation };
+    },
+    retryBlock,
+    recordSuccess(attempt: NeuralOcrAttempt): boolean {
+      if (attempt.generation !== generation) return false;
+      consecutiveFailures = 0;
+      disabled = false;
+      notBeforeMs = Number.NEGATIVE_INFINITY;
+      return true;
+    },
+    recordFailure(attempt: NeuralOcrAttempt, nowMs: number): NeuralOcrFailureOutcome {
+      if (attempt.generation !== generation || disabled) return { kind: 'ignored' };
+      consecutiveFailures++;
+      if (consecutiveFailures >= maxFailures) {
+        disabled = true;
+        notBeforeMs = Number.POSITIVE_INFINITY;
+        return { kind: 'circuit-open', consecutiveFailures };
+      }
+      const cooldownMs = Math.min(
+        maxCooldownMs,
+        baseCooldownMs * 2 ** (consecutiveFailures - 1),
+      );
+      notBeforeMs = nowMs + cooldownMs;
+      return { kind: 'cooldown', consecutiveFailures, cooldownMs };
+    },
+    reset(): void {
+      generation++;
+      consecutiveFailures = 0;
+      disabled = false;
+      notBeforeMs = Number.NEGATIVE_INFINITY;
+    },
+  };
+}
+
+const neuralRetry = createNeuralOcrRetryGate();
 
 /** RGBA 位图 → 灰度（渲染端没有 Node 的 png.ts，不能 import bitmapToGray）。 */
 function rgbaToGray(bmp: Bitmap): Uint8Array {
@@ -480,12 +587,49 @@ function rgbaToGray(bmp: Bitmap): Uint8Array {
   return out;
 }
 
+type NeuralNamesFn = NonNullable<WorkerApi['recognizeNames']>;
+
+function logNeuralFailure(outcome: NeuralOcrFailureOutcome, reason: string): void {
+  if (outcome.kind === 'cooldown') {
+    log(
+      `🧠 神经网络 OCR 暂不可用（${reason}）→ 本次回退模板匹配` +
+      `（连续第 ${outcome.consecutiveFailures} 次，${outcome.cooldownMs}ms 后可重试）`,
+    );
+  } else if (outcome.kind === 'circuit-open') {
+    log(
+      `🧠 神经网络 OCR 连续 ${outcome.consecutiveFailures} 次失败（${reason}）` +
+      '→ 本面板回退模板匹配，切换面板/会话后重试',
+    );
+  }
+}
+
 /**
- * OCR 失败是否只是**暂时**（数据还没加载完）—— 这种不要整局禁用，
- * 下一次面板出现时再试；缺模型/原生运行时才是永久降级。
+ * 发起一次神经网络 OCR 并把成功/失败记入同一熔断器；失败返回 null（调用方回退模板匹配）。
+ * `attempt` 来自 `tryBegin`，仍在冷却或已熔断时识别入口根本不会裁名字带。
  */
-function isTransientNeuralFailure(reason: string): boolean {
-  return /数据未就绪|尚未就绪|dataset/.test(reason);
+async function callNeuralNames(
+  fn: NeuralNamesFn,
+  attempt: NeuralOcrAttempt,
+  bands: readonly GrayNameBand[],
+): Promise<readonly (AugmentNameMatch | null)[] | null> {
+  try {
+    const res = (await fn(bands)) as {
+      readonly ok?: boolean;
+      readonly matches?: readonly (AugmentNameMatch | null)[];
+      readonly reason?: string;
+    } | null;
+    if (!res?.ok || !Array.isArray(res.matches)) {
+      const reason = res?.reason ?? '返回格式异常';
+      logNeuralFailure(neuralRetry.recordFailure(attempt, performance.now()), reason);
+      return null;
+    }
+    neuralRetry.recordSuccess(attempt);
+    return res.matches;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    logNeuralFailure(neuralRetry.recordFailure(attempt, performance.now()), `调用失败：${detail}`);
+    return null;
+  }
 }
 
 /** 从整帧裁每张卡的名字带，交给主进程的神经网络 OCR；失败返回空 Map（→ 模板匹配兜底）。 */
@@ -495,7 +639,9 @@ async function readNeuralNames(
 ): Promise<Map<number, AugmentNameMatch | null>> {
   const matches = new Map<number, AugmentNameMatch | null>();
   const fn = api?.recognizeNames;
-  if (neuralDisabled || typeof fn !== 'function') return matches;
+  if (typeof fn !== 'function') return matches;
+  const attempt = neuralRetry.tryBegin(performance.now());
+  if (attempt === null) return matches;
   const bands: GrayNameBand[] = [];
   const indexes: number[] = [];
   for (const [index, card] of cards.entries()) {
@@ -505,29 +651,10 @@ async function readNeuralNames(
     indexes.push(index);
   }
   if (bands.length === 0) return matches;
-  try {
-    const res = (await fn(bands)) as {
-      readonly ok?: boolean;
-      readonly matches?: readonly (AugmentNameMatch | null)[];
-      readonly reason?: string;
-    } | null;
-    if (!res?.ok || !Array.isArray(res.matches)) {
-      const reason = res?.reason ?? '返回格式异常';
-      if (isTransientNeuralFailure(reason)) {
-        log(`🧠 神经网络 OCR 暂不可用（${reason}）→ 本次回退模板匹配`);
-      } else {
-        neuralDisabled = true;
-        log(`🧠 神经网络 OCR 不可用（${reason}）→ 本局回退模板匹配`);
-      }
-      return matches;
-    }
-    for (const [i, index] of indexes.entries()) matches.set(index, res.matches[i] ?? null);
-    return matches;
-  } catch (err) {
-    neuralDisabled = true;
-    log(`🧠 神经网络 OCR 调用失败（${err instanceof Error ? err.message : String(err)}）→ 本局回退模板匹配`);
-    return matches;
-  }
+  const names = await callNeuralNames(fn, attempt, bands);
+  if (names === null) return matches;
+  for (const [i, index] of indexes.entries()) matches.set(index, names[i] ?? null);
+  return matches;
 }
 
 /** 单卡重随：只把被刷新的那几张卡裁名字带送主进程。 */
@@ -538,7 +665,9 @@ async function readNeuralRerollNames(
 ): Promise<Map<number, AugmentNameMatch | null>> {
   const matches = new Map<number, AugmentNameMatch | null>();
   const fn = api?.recognizeNames;
-  if (neuralDisabled || typeof fn !== 'function') return matches;
+  if (typeof fn !== 'function') return matches;
+  const attempt = neuralRetry.tryBegin(performance.now());
+  if (attempt === null) return matches;
   const bands: GrayNameBand[] = [];
   const indexes: number[] = [];
   for (const index of only) {
@@ -552,29 +681,10 @@ async function readNeuralRerollNames(
     indexes.push(index);
   }
   if (bands.length === 0) return matches;
-  try {
-    const res = (await fn(bands)) as {
-      readonly ok?: boolean;
-      readonly matches?: readonly (AugmentNameMatch | null)[];
-      readonly reason?: string;
-    } | null;
-    if (!res?.ok || !Array.isArray(res.matches)) {
-      const reason = res?.reason ?? '返回格式异常';
-      if (isTransientNeuralFailure(reason)) {
-        log(`🧠 神经网络 OCR 暂不可用（${reason}）→ 本次回退模板匹配`);
-      } else {
-        neuralDisabled = true;
-        log(`🧠 神经网络 OCR 不可用（${reason}）→ 本局回退模板匹配`);
-      }
-      return matches;
-    }
-    for (const [i, index] of indexes.entries()) matches.set(index, res.matches[i] ?? null);
-    return matches;
-  } catch (err) {
-    neuralDisabled = true;
-    log(`🧠 神经网络 OCR 调用失败（${err instanceof Error ? err.message : String(err)}）→ 本局回退模板匹配`);
-    return matches;
-  }
+  const names = await callNeuralNames(fn, attempt, bands);
+  if (names === null) return matches;
+  for (const [i, index] of indexes.entries()) matches.set(index, names[i] ?? null);
+  return matches;
 }
 
 /**
@@ -586,7 +696,12 @@ async function readNeuralRerollNames(
  * 同步识别完全相同的时序（一次只跑一条）。
  */
 let recognizeQueue: Promise<void> = Promise.resolve();
-function enqueueRecognize(opts: { readonly only?: readonly number[] } = {}): void {
+interface RecognizeCommandOptions {
+  readonly only?: readonly number[];
+  /** 控制器生成的唯一请求关联号；本 worker 在对应报告（成功/失败）里原样回传。 */
+  readonly requestId?: string;
+}
+function enqueueRecognize(opts: RecognizeCommandOptions = {}): void {
   recognizeQueue = recognizeQueue
     .then(() => recognize(opts))
     .catch((err: unknown) => {
@@ -594,8 +709,12 @@ function enqueueRecognize(opts: { readonly only?: readonly number[] } = {}): voi
     });
 }
 
-async function recognize(opts: { readonly only?: readonly number[] } = {}): Promise<void> {
+async function recognize(opts: RecognizeCommandOptions = {}): Promise<void> {
   const only = opts.only && opts.only.length > 0 ? opts.only : null;
+  // 请求关联号：非空字符串才回传（旧主进程不带号 → 报告也不带号，控制器走形状兼容路径）。
+  const requestId =
+    typeof opts.requestId === 'string' && opts.requestId.length > 0 ? opts.requestId : undefined;
+  const requestEcho = requestId !== undefined ? { requestId } : {};
   // ⚠️ 触发原因由**调用方式**决定（带 `only` = 单卡重随）：失败路径也必须带上它，
   // 否则主进程会把"重随重认失败"当成"开边沿整批识别"，一张标签都不剩。
   const origin: RecognizeOrigin = only ? 'reroll' : 'open';
@@ -608,6 +727,7 @@ async function recognize(opts: { readonly only?: readonly number[] } = {}): Prom
       origin,
       ...(only ? { refreshed: [...only] } : {}),
       fingerprints: latestFingerprints,
+      ...requestEcho,
     });
   };
   if (!config || !video || video.videoWidth === 0) {
@@ -684,7 +804,7 @@ async function recognize(opts: { readonly only?: readonly number[] } = {}): Prom
       tookMs: performance.now() - t0,
     });
     for (const n of out.notes) log(n);
-    api?.recognized?.(out.report);
+    api?.recognized?.({ ...out.report, ...requestEcho });
     return;
   }
 
@@ -723,7 +843,7 @@ async function recognize(opts: { readonly only?: readonly number[] } = {}): Prom
   frozenRects = out.frozenRects;
   watchRects = out.watchRects;
   latestFingerprints = out.fingerprints;
-  api?.recognized?.(out.report);
+  api?.recognized?.({ ...out.report, ...requestEcho });
 }
 
 /**
@@ -766,6 +886,8 @@ function lumaBytes(bmp: Bitmap): Uint8Array {
 
 function start(cfg: WorkerConfig): void {
   config = cfg;
+  // 新一场/重新启动：清空上一轮 OCR 的连续失败、冷却与熔断。
+  neuralRetry.reset();
   cancelStreamRebuild();
   if (timer !== null) {
     window.clearInterval(timer);
@@ -829,6 +951,7 @@ function stop(): void {
     window.clearInterval(timer);
     timer = null;
   }
+  neuralRetry.reset();
   log('门控已停止');
 }
 
@@ -839,6 +962,8 @@ function stop(): void {
  * （或上一块的基线）跨面板复用 —— 那会把"上一轮的卡"当成"这一轮没变"。
  */
 function unwatch(): void {
+  // 面板关闭：下一块面板重新给神经网络 OCR 有界重试预算，并忽略旧面板的在途回执。
+  neuralRetry.reset();
   watchRects = null;
   frozenRects = null;
   latestCards = [];
@@ -853,8 +978,15 @@ api?.onCommand((cmd, cfg) => {
   else if (cmd === 'unwatch') unwatch();
   else if (cmd === 'recognize') {
     // 带 `only` = 面板停留期间的**单卡重随**重识别（只重认变化的那几张）
-    const only = (cfg as { only?: readonly number[] } | undefined)?.only;
-    enqueueRecognize(Array.isArray(only) && only.length > 0 ? { only } : {});
+    // `requestId` = 控制器的请求关联号（原样回传到报告里）。
+    const cmdCfg = cfg as { only?: readonly number[]; requestId?: unknown } | undefined;
+    const only = cmdCfg?.only;
+    const requestId =
+      typeof cmdCfg?.requestId === 'string' && cmdCfg.requestId.length > 0 ? cmdCfg.requestId : undefined;
+    enqueueRecognize({
+      ...(Array.isArray(only) && only.length > 0 ? { only } : {}),
+      ...(requestId !== undefined ? { requestId } : {}),
+    });
   } else if (cmd === 'cadence') {
     const ms = (cfg as { intervalMs?: number } | undefined)?.intervalMs;
     if (typeof ms === 'number') setCadence(ms);

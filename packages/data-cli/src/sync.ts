@@ -12,6 +12,8 @@
  *     不阻断其它文件（`pnpm sync` 一直如此）；
  *   · **空的绝不写**：拿不到数据时保留旧文件，而不是用空数组覆盖 ——
  *     否则一次网络抖动就会把用户本地的可用数据清空；
+ *   · **未来 schema 的文件绝不覆盖**：旧程序读到更新版本写的数据必须报错并提示升级，
+ *     不能当缺文件用当前版本重新同步 —— 否则会把新版数据静默降级丢掉；
  *   · 原子写由 `@hexbox/data-store` 保证（`.tmp` → rename），读方永远看不到半截文件。
  *
  * 可测性：所有网络/写盘都通过注入点进来（provider 数组、store、fetch），
@@ -40,6 +42,7 @@ import {
 } from '@hexbox/core';
 import { fetchHeroDetails } from '@hexbox/provider-tencent';
 import {
+  isFutureSchemaError,
   openHttpCache,
   readBuilds,
   readDataset,
@@ -540,14 +543,15 @@ export function championIdKey(ids: readonly number[]): string {
 export function decideTemplatesRebuild(input: TemplateDecisionInput): TemplateDecision {
   if (input.force) return { rebuild: true, reason: '强制重建' };
   if (!input.hasExistingPack) return { rebuild: true, reason: '本地没有模板包' };
-  if (input.nextChampionIds.length === 0) return { rebuild: false, reason: '没有英雄列表' };
-  if (
-    championIdKey(input.previousChampionIds) !== championIdKey(input.nextChampionIds)
-  ) {
+  // 变体（60000+）没有独立头像、也不该为它们额外请求：比较与构建两侧都用同一口径。
+  const previousChampionIds = input.previousChampionIds.filter((id) => !isChampionVariant(id));
+  const nextChampionIds = input.nextChampionIds.filter((id) => !isChampionVariant(id));
+  if (nextChampionIds.length === 0) return { rebuild: false, reason: '没有英雄列表' };
+  if (championIdKey(previousChampionIds) !== championIdKey(nextChampionIds)) {
     return {
       rebuild: true,
       reason:
-        `英雄集合变化（${input.previousChampionIds.length} → ${input.nextChampionIds.length}）`,
+        `英雄集合变化（${previousChampionIds.length} → ${nextChampionIds.length}）`,
     };
   }
   return { rebuild: false, reason: '英雄集合未变' };
@@ -662,6 +666,20 @@ function carryNames(pack: TemplatePack, previousEncoded: string | null): Templat
 }
 
 /**
+ * 读取旧数据文件；普通损坏（JSON 语法/形状/非法版本）当缺失由本次同步覆盖修复，
+ * **但未来 schema 的错误必须原样冒泡**：把它当缺失会让旧程序用当前版本覆盖新版数据
+ * （静默降级丢数据）。冒泡发生在任何写入之前，CLI/悬浮窗据此提示"请升级程序"。
+ */
+async function readPreviousOrNull<T>(read: () => Promise<T | null>): Promise<T | null> {
+  try {
+    return await read();
+  } catch (err) {
+    if (isFutureSchemaError(err)) throw err;
+    return null;
+  }
+}
+
+/**
  * 跑一次完整同步：图鉴 → 榜单 → 单英雄详情 → 头像模板（按需）。
  *
  * 阶段之间**互不阻断**：任何一个阶段失败都只记录到 `failures`，
@@ -708,11 +726,11 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
   const aborted = (): boolean => signal?.aborted === true;
   const emit = (progress: SyncProgress): void => options.onProgress?.(progress);
 
-  // 旧文件：用于"空不覆盖"与模板重建判据
-  const previousDataset = await store.readDataset(root).catch(() => null);
-  const previousRankings = await store.readRankings(root).catch(() => null);
-  const previousBuilds = await store.readBuilds(root).catch(() => null);
-  const previousTemplates = await store.readTemplates(root).catch(() => null);
+  // 旧文件：用于"空不覆盖"与模板重建判据；损坏当缺失，未来 schema 绝不吞。
+  const previousDataset = await readPreviousOrNull(() => store.readDataset(root));
+  const previousRankings = await readPreviousOrNull(() => store.readRankings(root));
+  const previousBuilds = await readPreviousOrNull(() => store.readBuilds(root));
+  const previousTemplates = await readPreviousOrNull(() => store.readTemplates(root));
 
   let dataDate =
     previousRankings?.meta.dataDate ??
@@ -730,6 +748,8 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
     emit({ stage: 'static', label, done: i, total: staticTotal });
     try {
       const ds = await provider.load(signal);
+      // 取消后才返回的数据不再进入合并（它可能是最后一个到达的源，随后也不许落盘）。
+      if (aborted()) break;
       datasets.push(ds);
       emit({
         stage: 'static',
@@ -753,7 +773,10 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
   }
 
   let dataset: Dataset | null = null;
-  if (datasets.length > 0) {
+  if (aborted()) {
+    // 取消优先于合并/写盘：即使前面的源已经成功，也保留现有图鉴不动。
+    skipped.push({ stage: 'static', reason: '已取消，保留现有图鉴' });
+  } else if (datasets.length > 0) {
     const mergedStatic = mergeStaticDatasets(datasets, previousDataset);
     dataset = mergedStatic.dataset;
     if (datasetHasContent(dataset)) {
@@ -805,7 +828,11 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
       const label = provider.info.displayName;
       emit({ stage: 'rankings', label, done: i, total: rankingTotal });
       try {
-        snapshot = await provider.load(signal);
+        const loaded = await provider.load(signal);
+        // provider 在取消后仍可能 resolve（旧实现会返回空快照）：结果同样不许采用，
+        // 否则 mergeRankingSnapshot 会把旧榜回填后当作"新数据"写一次盘。
+        if (aborted()) break;
+        snapshot = loaded;
         emit({
           stage: 'rankings',
           label,
@@ -827,7 +854,9 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
         snapshot = null;
       }
     }
-    if (snapshot) {
+    if (aborted()) {
+      skipped.push({ stage: 'rankings', reason: '已取消，保留现有榜单' });
+    } else if (snapshot) {
       // 逐列表回退：两张榜来自两个独立接口，一边失败不许删掉另一边。
       const mergedRanking = mergeRankingSnapshot(snapshot, previousRankings);
       const next = mergedRanking.snapshot;
@@ -856,7 +885,7 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
       } else {
         skipped.push({
           stage: 'rankings',
-          reason: aborted() ? '已取消' : '上游无数据（维护中或未更新），保留现有榜单',
+          reason: '上游无数据（维护中或未更新），保留现有榜单',
         });
       }
     } else {
@@ -952,12 +981,15 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
       skipped.push({ stage: 'templates', reason: decision.reason });
     } else {
       emit({ stage: 'templates', label: '头像模板', done: 0, total: championIds.length });
-      const champions: TemplateChampion[] = (effectiveDataset?.champions ?? []).map((c) => ({
-        id: c.id,
-        name: c.name,
-        alias: c.alias,
-        iconPath: c.iconPath,
-      }));
+      // 只拉真实英雄头像：变体没有独立模板，给它们发请求只会多打 60000+ 的 404。
+      const champions: TemplateChampion[] = (effectiveDataset?.champions ?? [])
+        .filter((c) => !isChampionVariant(c.id))
+        .map((c) => ({
+          id: c.id,
+          name: c.name,
+          alias: c.alias,
+          iconPath: c.iconPath,
+        }));
       const build = options.buildTemplates ?? fetchTemplates;
       try {
         const pack = await build(champions, { signal });
@@ -997,7 +1029,8 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
   }
 
   return report({
-    ok: wrote.length > 0,
+    // 取消不是成功：即使取消前已有阶段写盘，报告也不能是 ok（否则首启节流会误记成功）。
+    ok: wrote.length > 0 && !aborted(),
     aborted: aborted(),
     wrote,
     failures,

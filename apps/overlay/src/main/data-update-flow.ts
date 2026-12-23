@@ -191,7 +191,8 @@ export function createDataUpdateFlow(deps: DataUpdateFlowDeps): DataUpdateFlow {
         if (!deps.hasLocalData()) {
           log(`首次运行：没有本地数据 → 后台自动下载到 ${deps.dataDir}`);
           const report = await runSync('auto');
-          if (report?.ok) {
+          // 取消不是成功：不记 lastCheckAt，否则 24h 节流会把首启的取消当成"已检查过"。
+          if (report?.ok && !report.aborted) {
             await writeState({
               ...state,
               lastCheckAt: now().toISOString(),

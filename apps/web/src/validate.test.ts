@@ -26,7 +26,7 @@ function validDataset(): Record<string, unknown> {
   };
 }
 
-/** 最小可用 rankings。 */
+/** 最小可用 rankings（覆盖 RankView 模板实际读取的全部字段）。 */
 function validRankings(): Record<string, unknown> {
   return {
     meta: {
@@ -34,9 +34,40 @@ function validRankings(): Record<string, unknown> {
       dataDate: '20261101',
       fetchedAt: '2026-11-02T14:48:37.994Z',
     },
-    augments: [{ id: 1001, winRate: 0.5, pickRate: 0.2 }],
-    heroes: [{ championId: 1, winRate: 0.51, pickRate: 0.11 }],
+    augments: [
+      {
+        id: 1001,
+        level: 255,
+        winRate: 0.5,
+        pickRate: 0.2,
+        winRank: 3,
+        winRankChange: 1,
+        pickRank: 2,
+        pickRankChange: -1,
+        bestHeroes: [1],
+      },
+    ],
+    heroes: [
+      {
+        championId: 1,
+        rank: 2,
+        rankChangeDesc: '上升1位',
+        rankChange: 1,
+        winRate: 0.51,
+        pickRate: 0.11,
+        bestPartners: [],
+        avgDeathTime: 243.5686,
+        avgParticipationRate: 0.67,
+        avgDamageRatio: 0.21,
+        avgTankRatio: 0.14,
+      },
+    ],
   };
+}
+
+/** 取可变的榜单行用于构造脏数据（测试夹具本身就是普通对象）。 */
+function rows(raw: Record<string, unknown>, key: 'augments' | 'heroes'): Record<string, unknown>[] {
+  return raw[key] as Record<string, unknown>[];
 }
 
 /** 断言抛出「数据不兼容」错误，且错误信息带字段名（方便定位脏数据）。 */
@@ -153,6 +184,99 @@ test('parseRankings：榜单条目缺数值字段 → 拒绝（排序会对 unde
   const raw2 = validRankings();
   raw2.augments = [{ id: 1001, winRate: '0.5', pickRate: 0.2 }];
   assertIncompatible(() => parseRankings(raw2), 'augments[0].winRate');
+});
+
+test('parseRankings：海克斯行缺 RankView 读取的 rank/change/bestHeroes → 带下标拒绝', () => {
+  for (const key of ['winRank', 'winRankChange', 'pickRank', 'pickRankChange']) {
+    const raw = validRankings();
+    const row = rows(raw, 'augments')[0]!;
+    delete row[key];
+    assertIncompatible(() => parseRankings(raw), `augments[0].${key}`);
+  }
+
+  const raw = validRankings();
+  delete rows(raw, 'augments')[0]!.bestHeroes;
+  assertIncompatible(() => parseRankings(raw), 'augments[0].bestHeroes');
+});
+
+test('parseRankings：bestHeroes 不是有限数字数组 → 拒绝（slice/渲染需要合法 id 列表）', () => {
+  const badCases: [unknown, string][] = [
+    [null, 'augments[0].bestHeroes'],
+    ['1,2', 'augments[0].bestHeroes'],
+    [{}, 'augments[0].bestHeroes'],
+    [[1, '2'], 'augments[0].bestHeroes[1]'],
+    [[1, Number.NaN], 'augments[0].bestHeroes[1]'],
+  ];
+  for (const [bad, field] of badCases) {
+    const raw = validRankings();
+    rows(raw, 'augments')[0]!.bestHeroes = bad;
+    assertIncompatible(() => parseRankings(raw), field);
+  }
+});
+
+test('parseRankings：英雄行缺 rank/rankChange/平均值等模板读取字段 → 带下标拒绝', () => {
+  for (const key of [
+    'rank',
+    'rankChange',
+    'avgDeathTime',
+    'avgParticipationRate',
+    'avgDamageRatio',
+    'avgTankRatio',
+  ]) {
+    const raw = validRankings();
+    const row = rows(raw, 'heroes')[0]!;
+    delete row[key];
+    assertIncompatible(() => parseRankings(raw), `heroes[0].${key}`);
+  }
+});
+
+test('parseRankings：模板读取的数值字段类型错误/非有限值 → 带字段名拒绝', () => {
+  const badValues: unknown[] = [null, '1', Number.NaN, Number.POSITIVE_INFINITY];
+  for (const key of ['winRank', 'winRankChange', 'pickRank', 'pickRankChange']) {
+    for (const bad of badValues) {
+      const raw = validRankings();
+      rows(raw, 'augments')[0]![key] = bad;
+      assertIncompatible(() => parseRankings(raw), `augments[0].${key}`);
+    }
+  }
+  for (const key of [
+    'rank',
+    'rankChange',
+    'avgDeathTime',
+    'avgParticipationRate',
+    'avgDamageRatio',
+    'avgTankRatio',
+  ]) {
+    for (const bad of badValues) {
+      const raw = validRankings();
+      rows(raw, 'heroes')[0]![key] = bad;
+      assertIncompatible(() => parseRankings(raw), `heroes[0].${key}`);
+    }
+  }
+});
+
+test('parseRankings：meta.fetchedAt 缺失/空/非字符串 → 拒绝（抓取时间也是必展示字段）', () => {
+  for (const bad of [undefined, null, '', 20261102]) {
+    const raw = validRankings();
+    const meta = raw.meta as Record<string, unknown>;
+    if (bad === undefined) delete meta.fetchedAt;
+    else meta.fetchedAt = bad;
+    assertIncompatible(() => parseRankings(raw), 'meta.fetchedAt');
+  }
+});
+
+test('parseRankings：模板可处理的边界值通过（空 bestHeroes、零/负排名变化、零排名）', () => {
+  const raw = validRankings();
+  const augment = rows(raw, 'augments')[0]!;
+  augment.bestHeroes = [];
+  augment.winRank = 0;
+  augment.winRankChange = -3;
+  augment.pickRankChange = 0;
+  const hero = rows(raw, 'heroes')[0]!;
+  hero.rank = 0;
+  hero.rankChange = -12;
+  hero.avgDeathTime = 0;
+  assert.equal(parseRankings(raw), raw);
 });
 
 test('parseDataset/parseRankings：未来 schema 版本明确拒绝并提示升级', () => {

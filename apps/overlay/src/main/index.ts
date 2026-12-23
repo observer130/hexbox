@@ -560,6 +560,7 @@ import {
   recordRootDir,
   type SessionRecorder,
 } from './session-recorder.ts';
+import { startAugmentSession, tryCreateSessionRecorder } from './augment-start-flow.ts';
 import {
   attachCloseToTrayHide,
   createTray,
@@ -1508,6 +1509,8 @@ const augmentLabelSink: AugmentLabelSink = {
  * "已经算出来的东西"交给观察者，落地由这里决定（控制器因此保持可被纯 Node 回放）。
  */
 let augmentRecorder: SessionRecorder | null = null;
+/** 录制器在本局创建失败后明确降级：同一会话号内不再重试，下一局换号后重试。 */
+let augmentRecordingUnavailableFor: number | null = null;
 
 /** 懒建控制器（构造很轻；真正建流的是 `start()`）。 */
 function ensureAugmentController(): AugmentController {
@@ -1572,6 +1575,7 @@ function ensureAugmentController(): AugmentController {
  */
 function ensureRecorder(controller: AugmentController): void {
   if (!sessionRecordEnabled()) return;
+  if (augmentRecordingUnavailableFor === augmentSession) return;
   const geo = controller.geometry;
   const patch = {
     gating: geo
@@ -1604,12 +1608,20 @@ function ensureRecorder(controller: AugmentController): void {
     augmentRecorder.setMeta(patch);
     return;
   }
-  augmentRecorder = createSessionRecorder({
-    rootDir: recordRootDir(dirname(resolveDataDir())),
-    suffix: `${lastPhase}`,
-    meta: { trigger: 'api', champion: null, notes: ['常驻覆盖层入口（dev:overlay）'], ...patch },
-  });
-  augmentRecorder.phase({ atMs: Date.now(), phase: lastPhase });
+  const recorder = tryCreateSessionRecorder(() => {
+    const created = createSessionRecorder({
+      rootDir: recordRootDir(dirname(resolveDataDir())),
+      suffix: `${lastPhase}`,
+      meta: { trigger: 'api', champion: null, notes: ['常驻覆盖层入口（dev:overlay）'], ...patch },
+    });
+    created.phase({ atMs: Date.now(), phase: lastPhase });
+    return created;
+  }, (line) => console.warn(line));
+  if (!recorder) {
+    augmentRecordingUnavailableFor = augmentSession;
+    return;
+  }
+  augmentRecorder = recorder;
 }
 
 function applyAugmentChain(stage: string): void {
@@ -1629,6 +1641,7 @@ function applyAugmentChain(stage: string): void {
       augmentRecorder.close(augment.snapshot());
       augmentRecorder = null;
     }
+    augmentRecordingUnavailableFor = null;
     return;
   }
   if (t.action !== 'start') return;
@@ -1637,61 +1650,47 @@ function applyAugmentChain(stage: string): void {
   // ⚠️ 录制器要在 `start()` **之前**就存在：`start()` 里的第一次 2999 轮询会立即起飞，
   //    录制器后建就会丢掉那一条采样（审查发现）。先用默认几何建，
   //    等 `start()` 返回后再用 `setMeta()` 补写真实几何。
-  if (sessionRecordEnabled() && !augmentRecorder) {
-    augmentRecorder = createSessionRecorder({
-      rootDir: recordRootDir(dirname(resolveDataDir())),
-      suffix: `${stage}`,
-      meta: {
-        trigger: 'api',
-        gating: null,
-        region: PANEL_ROW_REGION,
-        altRegion: PANEL_ROW_REGION,
-        windowPhysical: null,
-        display: null,
-        data: null,
-        champion: null,
-        notes: ['常驻覆盖层入口（dev:overlay）'],
-      },
-    });
-    augmentRecorder.phase({ atMs: Date.now(), phase: stage });
-  }
-  const token = t.token;
-  console.log(
-    `[hexbox] 进入对局（${stage}）→ 启动局内海克斯链路（常态零取帧：API 触发 + 常驻屏幕流）`,
-  );
-  void controller
-    .start(token)
-    .then((state) => {
-      if (augmentStartIsStale(token, augmentSession)) {
-        // 这一代已经作废（期间确认离开又回来 / 退出）：**什么都不做**。
-        // 它自己的屏幕流已由控制器在每个 await 检查点按令牌收干净。
-        console.log(
-          `[hexbox] ⏹ 忽略已作废的启动结果（令牌 ${token} ≠ 当前会话 ${augmentSession}）` +
-            ' —— 不碰当前会话的流与标签',
-        );
-        return;
-      }
-      if (state === 'stream') {
-        augmentState = 'running';
-        console.log('[hexbox] 局内海克斯链路已就绪（面板开边沿才取帧；关闭边沿立刻清空标签）');
-        ensureRecorder(controller);
-        return;
-      }
-      augmentState = 'failed';
-      console.warn(
-        '⚠ 局内海克斯链路未能启动（常驻屏幕流不可用，详见上面带 ⚠ 的日志）\n' +
-          '         → 本局只显示选人标签；下一局会重试',
-      );
-      controller.stop('屏幕流不可用', { token });
-    })
-    .catch((e: unknown) => {
-      if (augmentStartIsStale(token, augmentSession)) return;
-      augmentState = 'failed';
-      console.warn('[hexbox] 局内海克斯链路启动异常：', e instanceof Error ? e.message : e);
-      // 控制器内部已兜住异常（返回 unavailable），这里是双保险：
-      // 绝不允许异常之后还留着一条在跑的屏幕流
-      controller.stop('启动异常', { token });
-    });
+  void startAugmentSession({
+    stage,
+    token: t.token,
+    recordingEnabled: sessionRecordEnabled(),
+    hasRecorder: augmentRecorder !== null,
+    recordingUnavailable: augmentRecordingUnavailableFor === t.token,
+    createRecorder: () => {
+      const recorder = createSessionRecorder({
+        rootDir: recordRootDir(dirname(resolveDataDir())),
+        suffix: `${stage}`,
+        meta: {
+          trigger: 'api',
+          gating: null,
+          region: PANEL_ROW_REGION,
+          altRegion: PANEL_ROW_REGION,
+          windowPhysical: null,
+          display: null,
+          data: null,
+          champion: null,
+          notes: ['常驻覆盖层入口（dev:overlay）'],
+        },
+      });
+      recorder.phase({ atMs: Date.now(), phase: stage });
+      return recorder;
+    },
+    onRecorderCreated: (recorder) => {
+      augmentRecorder = recorder;
+    },
+    onRecordingUnavailable: () => {
+      augmentRecordingUnavailableFor = t.token;
+    },
+    startController: (token) => controller.start(token),
+    stopController: (reason, token) => controller.stop(reason, { token }),
+    setState: (state) => {
+      augmentState = state;
+    },
+    isStale: (token) => augmentStartIsStale(token, augmentSession),
+    // ensureRecorder 自己也会兜底创建失败（同局降级标记在上面的回调中落下），
+    // 因此录制器元数据/后置创建的任何异常都不会反过来把已启动的链路判为 failed。
+    ensureRecorderMetadata: () => ensureRecorder(controller),
+  });
 }
 
 /**

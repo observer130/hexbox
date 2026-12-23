@@ -202,6 +202,37 @@ test('首次运行：自动下载失败 → 只发气泡、不写检查时间（
   }
 });
 
+test('首次运行：自动下载被取消 → 即使报告误报 ok，也不写检查时间、不视为成功', async () => {
+  // 审查复现：旧逻辑只看 report.ok 就写 lastCheckAt，取消后的 24h 节流会把这次
+  // 未完成的首次下载当成"已检查"，下次启动不再尝试。这里即使 runSync 误报 ok=true，
+  // 只要 aborted=true 也必须不落状态。
+  const restore = cleanEnv();
+  try {
+    let notice: { title: string; content: string } | null = null;
+    let ran = 0;
+    const h = await harness({
+      hasLocalData: () => false,
+      notify: (title, content) => {
+        notice = { title, content };
+      },
+    });
+    const flow = createDataUpdateFlow({
+      ...h.deps,
+      runSync: async () => {
+        ran++;
+        return makeReport({ ok: true, aborted: true, wrote: [], dataDate: '' });
+      },
+    });
+    flow.checkOnStartup();
+    await waitFor(() => ran === 1, '取消的自动下载');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(notice, null, '取消不弹成功/失败气泡');
+    assert.equal(existsSync(h.deps.checkStatePath), false, '取消不写 lastCheckAt → 下次启动仍会尝试');
+  } finally {
+    restore();
+  }
+});
+
 /* ------------------------------------------------------------------ */
 /* 启动检查                                                            */
 /* ------------------------------------------------------------------ */

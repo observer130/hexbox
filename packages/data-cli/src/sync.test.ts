@@ -1,5 +1,5 @@
 /**
- * 同步引擎测试（不联网、不碰磁盘）
+ * 同步引擎测试（不联网；仅未来 schema/损坏修复两个边界用真实临时目录，其余用内存存储）
  *
  * 覆盖的是"更新数据"最容易出事的几条语义：
  *   · 部分源失败 → 仍写成功的部分；
@@ -11,7 +11,11 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
+import { DATA_SCHEMA_VERSION } from '@hexbox/core';
 import type {
   ChampionDetail,
   ChampionDetailSet,
@@ -35,6 +39,7 @@ import {
   mergeStaticDatasets,
   collectionShrank,
   computeJoinCoverage,
+  fileSyncStore,
   runDataSync,
   syncExitCode,
   templatesRequiredCount,
@@ -248,6 +253,41 @@ test('decideTemplatesRebuild：缺包/强制/英雄集合变化才重建', () =>
       .rebuild,
     false,
     '没有英雄列表时不重建（会白拉 0 个）',
+  );
+});
+
+test('decideTemplatesRebuild：比较前过滤变体 → 真实数据 254 个（173 真实 + 81 变体）不再误判重建', () => {
+  // 审查回归：旧实现直接比较未过滤的 id，真实数据里两边都混着 60000+ 的变体，
+  // 下游覆盖率却按过滤后的真实英雄算，于是每次都以为"集合变了"而重建。
+  const real = Array.from({ length: 173 }, (_, i) => i + 1);
+  const oldVariants = Array.from({ length: 81 }, (_, i) => 60000 + i);
+  const newVariants = Array.from({ length: 81 }, (_, i) => 60200 + i);
+  assert.equal(
+    decideTemplatesRebuild({
+      hasExistingPack: true,
+      previousChampionIds: [...real, ...oldVariants],
+      nextChampionIds: [...real, ...newVariants],
+    }).rebuild,
+    false,
+    '只有变体变化、有效英雄集合不变 → 不应重建',
+  );
+  assert.equal(
+    decideTemplatesRebuild({
+      hasExistingPack: true,
+      previousChampionIds: [...real, ...oldVariants],
+      nextChampionIds: [...real, 274],
+    }).rebuild,
+    true,
+    '真实英雄集合变化 → 必须重建',
+  );
+  assert.equal(
+    decideTemplatesRebuild({
+      hasExistingPack: true,
+      previousChampionIds: oldVariants,
+      nextChampionIds: [...newVariants, 99999],
+    }).rebuild,
+    false,
+    '全是变体 → 过滤后是空集合，不重建',
   );
 });
 
@@ -469,6 +509,73 @@ test('runDataSync：英雄集合未变 → 不重建模板', async () => {
   assert.ok(report.skipped.some((s) => s.stage === 'templates'));
 });
 
+test('runDataSync：含变体的真实数据、有效英雄集合未变 → 不重建模板（254 vs 173 回归）', async () => {
+  // 审查复现：旧图鉴里 254 个（含 81 个变体），新拉到的图鉴 173 个真实英雄（或带另一批变体），
+  // 旧逻辑判为集合变化，于是对 60000+ 的变体也发详情请求并重建模板。过滤后两边都是同样 173 个。
+  const real = Array.from({ length: 173 }, (_, i) => champion(i + 1));
+  const oldVariants = Array.from({ length: 81 }, (_, i) => champion(60000 + i));
+  const newVariants = Array.from({ length: 81 }, (_, i) => champion(60200 + i));
+  let built = 0;
+  const { store, writes } = memoryStore({
+    dataset: ds('old', { champions: [...real, ...oldVariants] }),
+    templates: encodePack(packOf(real.map((c) => c.id), true)),
+  });
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    staticProviders: [
+      staticProvider('cdragon', async () =>
+        ds('cdragon', { champions: [...real, ...newVariants] }),
+      ),
+    ],
+    rankingProviders: [],
+    fetchDetails: async (ids) => ids.map((id) => detail(id)),
+    buildTemplates: async (champions) => {
+      built++;
+      return packOf(champions.map((c) => c.id));
+    },
+  });
+
+  assert.equal(built, 0, '有效英雄集合未变（173）→ 不应重建模板');
+  assert.equal(writes.includes('templates'), false);
+  assert.equal(report.templatesRebuilt, false);
+  assert.ok(report.skipped.some((s) => s.stage === 'templates' && /未变/.test(s.reason)));
+});
+
+test('runDataSync：新增真实英雄 → 重建只抓真实英雄（不请求变体），覆盖率按真实英雄数算', async () => {
+  // 审查复现：旧实现把 60000+ 变体也塞进 fetchDetails/buildTemplates；
+  // 并且算覆盖率时分母用未过滤的 champions.length（含变体），导致模板构建永远失败。
+  let requested: number[] = [];
+  const { store, files } = memoryStore({
+    dataset: ds('old', { champions: [champion(1), champion(2), champion(60001), champion(60002)] }),
+    templates: encodePack(packOf([1, 2], true)),
+  });
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    staticProviders: [
+      staticProvider('cdragon', async () =>
+        ds('cdragon', {
+          champions: [champion(1), champion(2), champion(3), champion(60001), champion(60002), champion(60267)],
+        }),
+      ),
+    ],
+    rankingProviders: [],
+    fetchDetails: async (ids) => ids.map((id) => detail(id)),
+    buildTemplates: async (champions) => {
+      requested = champions.map((c) => c.id);
+      // 模板构建器只产得出真实英雄（写死过滤），旧分母 6 会让 3/6 判成"没健康标签"而失败。
+      return packOf(champions.filter((c) => c.id < 60000).map((c) => c.id));
+    },
+    encodeTemplates: (pack) => encodePack(pack),
+  });
+
+  assert.deepEqual(requested, [1, 2, 3], '只请求真实英雄，不请求 60001/60002/60267 变体');
+  assert.equal(report.templatesRebuilt, true);
+  const written = decodePack(files.get('templates') as string);
+  assert.equal(written.count, 3);
+});
+
 test('runDataSync：英雄集合变化 → 重建模板，并把旧包的名字指纹带过去', async () => {
   const previousPack = packOf([1], true);
   const { store, files } = memoryStore({
@@ -510,6 +617,144 @@ test('runDataSync：取消 → 一个文件都不写，报告 aborted', async ()
   assert.equal(report.ok, false);
   assert.equal(report.aborted, true);
   assert.deepEqual(writes, []);
+});
+
+test('runDataSync：CDragon 已完成后取消 → 不写 dataset，report.ok=false 且保留失败信息', async () => {
+  // 审查复现：CDragon 已 resolve，腾讯静态源请求期间用户取消并抛 AbortError。
+  // 旧实现照样用 CDragon 新数据 + 旧 hextechs 回填写出 dataset.json，且 ok=true。
+  const seeded = ds('old', {
+    champions: [champion(1)],
+    augments: [{} as never],
+    items: [{} as never],
+    hextechs: [hex(1001, '旧国服海克斯')],
+  });
+  const previousRankings = snapshot('20261001', {
+    augments: [{} as never],
+    heroes: [{} as never],
+  });
+  const { store, writes, files } = memoryStore({
+    dataset: seeded,
+    rankings: previousRankings,
+    templates: encodePack(packOf([1], true)),
+  });
+  const controller = new AbortController();
+  let rankingLoads = 0;
+  let detailCalls = 0;
+  let templateBuilds = 0;
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    signal: controller.signal,
+    staticProviders: [
+      staticProvider('cdragon', async () =>
+        ds('cdragon', {
+          champions: [champion(1)],
+          augments: [{} as never],
+          items: [{} as never],
+        }),
+      ),
+      staticProvider('tencent', async () => {
+        controller.abort(); // CDragon 已经完成，腾讯请求期间用户点了取消
+        const err = new Error('This operation was aborted');
+        err.name = 'AbortError';
+        throw err;
+      }),
+    ],
+    rankingProviders: [
+      rankingProvider('tencent', async () => {
+        rankingLoads++;
+        return snapshot('20261005', { heroes: [{} as never] });
+      }),
+    ],
+    fetchDetails: async (ids) => {
+      detailCalls++;
+      return ids.map((id) => detail(id));
+    },
+    buildTemplates: async (champions) => {
+      templateBuilds++;
+      return packOf(champions.map((c) => c.id));
+    },
+  });
+
+  assert.equal(report.aborted, true);
+  assert.equal(report.ok, false, '取消不是成功');
+  assert.deepEqual(writes, [], '取消后一个文件都不许写');
+  assert.deepEqual(files.get('dataset'), seeded, '旧图鉴必须保持原样');
+  assert.deepEqual(files.get('rankings'), previousRankings, '旧榜单必须保持原样');
+  assert.equal(rankingLoads, 0, '取消后不再进入排行榜阶段');
+  assert.equal(detailCalls, 0, '取消后不再拉单英雄详情');
+  assert.equal(templateBuilds, 0, '取消后不再构建模板');
+  assert.ok(
+    report.failures.some((f) => f.stage === 'static' && /aborted/i.test(f.message)),
+    '取消时仍保留失败信息',
+  );
+  assert.ok(report.skipped.some((s) => s.stage === 'static' && /已取消/.test(s.reason)));
+});
+
+test('runDataSync：排行榜阶段取消 → 不用旧榜回填写 rankings，report.ok=false', async () => {
+  // 审查复现：provider 在取消后返回空快照，旧实现把它与旧榜合并后写盘且 ok=true。
+  const previous = snapshot('20261001', {
+    augments: [{} as never],
+    heroes: [{} as never],
+  });
+  const { store, writes, files } = memoryStore({
+    dataset: ds('old', {
+      champions: [champion(1)],
+      augments: [{} as never],
+      items: [{} as never],
+      hextechs: [hex(1001, '旧国服海克斯')],
+    }),
+    rankings: previous,
+    templates: encodePack(packOf([1], true)),
+  });
+  const controller = new AbortController();
+  let detailCalls = 0;
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    signal: controller.signal,
+    staticProviders: [],
+    rankingProviders: [
+      rankingProvider('tencent', async () => {
+        controller.abort(); // 榜单请求期间取消；即便 provider 仍 resolve 出空快照
+        return snapshot('', {});
+      }),
+    ],
+    fetchDetails: async (ids) => {
+      detailCalls++;
+      return ids.map((id) => detail(id));
+    },
+  });
+
+  assert.equal(report.aborted, true);
+  assert.equal(report.ok, false);
+  assert.deepEqual(writes, [], '取消后不许把旧榜回填后写成 rankings.json');
+  assert.equal(files.get('rankings'), previous, '旧榜单必须保持原样');
+  assert.equal(detailCalls, 0);
+  assert.ok(report.skipped.some((s) => s.stage === 'rankings' && /已取消/.test(s.reason)));
+});
+
+test('runDataSync：取消前已写下的 dataset 保留，但 report.ok 不为 true', async () => {
+  const controller = new AbortController();
+  const { store, writes } = memoryStore();
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    signal: controller.signal,
+    staticProviders: [
+      staticProvider('cdragon', async () => ds('cdragon', { champions: [champion(1), champion(2)] })),
+    ],
+    rankingProviders: [],
+    fetchDetails: async (ids) => {
+      controller.abort();
+      return ids.slice(0, 1).map((id) => detail(id));
+    },
+    buildTemplates: async () => packOf([1, 2]),
+  });
+
+  assert.deepEqual(writes, ['dataset'], '取消前已写好的图鉴保留');
+  assert.equal(report.aborted, true);
+  assert.equal(report.ok, false, '已写文件不等于完整成功');
 });
 
 test('runDataSync：写盘抛错会冒泡（调用方必须知道"没写进去"）', async () => {
@@ -999,4 +1244,96 @@ test('computeJoinCoverage：口径正确，且能查出"文件非空但一条也
   assert.equal(broken[0]?.hit, 0, 'hextechs 为空时海克斯榜一条也 join 不上');
   assert.equal(broken[0]?.total, 3);
   assert.equal(broken.length, 2, '没有 builds 时不产生详情那一行');
+});
+
+/* ------------------------------------------------------------------ */
+/* 旧数据文件边界：未来 schema 绝不覆盖，真实损坏可覆盖修复             */
+/* ------------------------------------------------------------------ */
+
+test('runDataSync：旧文件是未来 schema → 错误冒泡、零写入、原文件不动（不许降级覆盖）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hexbox-sync-future-'));
+  try {
+    for (const file of ['dataset.json', 'rankings.json', 'builds.json'] as const) {
+      const path = join(dir, file);
+      const futureText = JSON.stringify({
+        meta: { schemaVersion: DATA_SCHEMA_VERSION + 1, futureOnly: true },
+        payload: { 新版: true },
+      });
+      writeFileSync(path, futureText);
+      let providerCalls = 0;
+      await assert.rejects(
+        () =>
+          runDataSync({
+            storeRoot: dir,
+            store: fileSyncStore,
+            staticProviders: [
+              staticProvider('cdragon', async () => {
+                providerCalls++;
+                return ds('cdragon', { champions: [champion(1)] });
+              }),
+            ],
+            rankingProviders: [
+              rankingProvider('tencent', async () => {
+                providerCalls++;
+                return snapshot('20261005', { heroes: [{ championId: 1 } as never] });
+              }),
+            ],
+            fetchDetails: async (ids) => {
+              providerCalls++;
+              return ids.map((id) => detail(id));
+            },
+            buildTemplates: async () => {
+              providerCalls++;
+              return packOf([1]);
+            },
+            encodeTemplates: (pack) => encodePack(pack),
+            signal: new AbortController().signal,
+          }),
+        (err: unknown) => {
+          assert.match(String(err), /更新版本的 hexbox/);
+          assert.equal((err as { code?: string }).code, 'future-schema');
+          return true;
+        },
+      );
+      assert.equal(providerCalls, 0, `${file}: 拒绝必须发生在任何拉取/写入之前`);
+      assert.equal(readFileSync(path, 'utf8'), futureText, `${file}: 新版数据必须原样保留`);
+      assert.deepEqual(readdirSync(dir), [file], `${file}: 零写入（无其它数据文件/.tmp）`);
+      rmSync(path);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runDataSync：旧文件真实损坏 → 当缺失由本次同步覆盖修复（恢复通道仍在）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hexbox-sync-corrupt-'));
+  try {
+    const path = join(dir, 'dataset.json');
+    writeFileSync(path, '{ 这不是合法 JSON');
+    const report = await runDataSync({
+      storeRoot: dir,
+      store: fileSyncStore,
+      staticProviders: [staticProvider('cdragon', async () => ds('cdragon', { champions: [champion(1)] }))],
+      rankingProviders: [
+        rankingProvider('tencent', async () => snapshot('20261005', { heroes: [{ championId: 1 } as never] })),
+      ],
+      fetchDetails: async (ids) => ids.map((id) => detail(id)),
+      buildTemplates: async () => packOf([1]),
+      encodeTemplates: (pack) => encodePack(pack),
+      signal: new AbortController().signal,
+    });
+
+    assert.equal(report.ok, true);
+    assert.ok(report.wrote.includes('dataset'));
+    const repaired = JSON.parse(readFileSync(path, 'utf8')) as Dataset;
+    assert.equal(repaired.meta.schemaVersion, DATA_SCHEMA_VERSION);
+    assert.deepEqual(repaired.champions.map((c) => c.id), [1]);
+    assert.deepEqual(
+      readdirSync(dir).filter((f) => f.endsWith('.tmp')),
+      [],
+      '修复写不得残留临时文件',
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

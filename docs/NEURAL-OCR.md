@@ -103,3 +103,79 @@ node --experimental-strip-types scripts/replay-session.mts debug/sessions/<dir> 
 | `apps/overlay/src/main/augment-stream.ts` | `augment:ocr-names` IPC 边界校验 |
 | `apps/overlay/src/main/index.ts` | 路径解析 / 懒加载 / `HEXBOX_OCR(_EP)` |
 | `apps/overlay/build.mjs` | 复制模型 + 当前平台 ORT 到 `dist/native/` |
+| `packages/vision/src/ocr-benchmark.ts` | OCR 基准纯逻辑：识别报告归一化、真值校验、覆盖率/准确率/弃读/高置信/延迟分层、跨会话汇总 |
+| `scripts/eval-augment-ocr.mts` | 只读审计 CLI：输出摘要/JSON；可选在录制 native 帧上重跑当前神经 OCR |
+
+## 离线基准与审计（`eval-augment-ocr`）
+
+审计**只读取**会话，不写会话目录，不改运行时阈值。在仓库根目录：
+
+```powershell
+# 1) 已有识别产物（不传目录则遍历 debug/sessions/*，也可传一个或多个会话目录/report.json）
+node --experimental-strip-types scripts/eval-augment-ocr.mts --out ..\ocr-benchmark.json
+
+# 2) 另外在录制 native 帧上重跑当前神经 OCR（CPU；模型/字典在 apps/overlay/resources/ocr）
+node --experimental-strip-types scripts/eval-augment-ocr.mts ..\sessions\<run> --neural `
+  --data-dir ..\data --out ..\ocr-neural.json
+
+# 3) 只有提供人工标注时才计算 accuracy
+node --experimental-strip-types scripts/eval-augment-ocr.mts ..\sessions\<run> `
+  --truth ..\labels\<run>.json --out ..\ocr-labeled.json
+```
+
+（PowerShell 里 `..\` 仅为示意，请按实际仓库位置传路径；隔离 worktree 缺 `data/` 或
+`onnxruntime-common` 时，`--data-dir` / `--native-dir` 可只读指向主树对应目录。）
+
+`--truth` / `--truth-dir/<会话名>.json` 的格式、全部选项与口径见 `--help`。人工标注按
+`events[].atMs` + `events[].cards[].index` 对应，校验 `schemaVersion: 1`，可只标一部分；
+`truth.session` 必须匹配会话目录名（传 `report.json` 也按所在目录名）。工具**不会**从
+旧识别结果推导真值：没有标注时 `accuracyOnDecided`、`accuracyOnAllLabeled`、
+`highConfidenceMisreadRate` 及 `highConfidenceLabeled` 均为 `null`/0，而不是 0% 错读。
+
+口径与限制：
+
+- 可测事实：事件/卡位数、命名与弃读数、`coverage = named / cards`、`tookMs` 分位数、
+  `origin`（open/reroll）分层、失败原因、审计门槛下的高置信数量。弃读是 `name=null`；
+  `okAllAbstained` 是 `ok=true` 且有卡位但全部弃读的事件。
+- **高置信只是审计门槛**（`score>0`：`score≥0.70 且 margin≥0.10`；`score≤0`：
+  `score≥-1.0 且 margin≥2.0`），不是运行时阈值，也未做概率校准。`score` 正负被用来
+  启发式标记 template-like / neural-like，但识别报告没有引擎字段，**不能证明某卡走了
+  哪条路径或发生了回退**。
+- accuracy 两口径：`correct/(correct+misread)` 是命名卡准确率；
+  `correct/labeled` 把已标注但弃读算未命中。只评估报告已检测的卡位，**不测检测召回**。
+- 延迟：录制 `tookMs` 是 worker 整轮识别耗时（含抓帧/IPC/回退），不是纯模型时延或端到端
+  展示延迟，且旧会话可能含 `<1ms` 样本（CLI 会逐会话 warning）。
+- `--neural` 重跑：只裁名字带并在录制 native 帧上按“不晚于事件的最近 native 帧、回看
+  ≤2000ms”配对；单卡 `latencyMs` 只含 crop+灰度+预处理+ORT+CTC，不含 PNG 解码/初始化/
+  预热/IPC。输出 accepted/`rejected_score`/`rejected_margin`/`no_text`/`error`/`unavailable`
+  计数、分位、以及与录制结果的**一致性**（agree/disagree、谁弃读）；一致性不是准确率。
+  重跑只覆盖名字带，事件级 `ok`/`reason`/`origin` 沿用录制元数据（`tookMs` 置 `null`），
+  只有卡位的命名、分数与真值判定来自重跑。
+
+### 真实录制初步基线（2026-12-18 只读运行，无人工真值）
+
+样本：主树 `debug/sessions/` 下 6 个真机录制；**全部 accuracy 指标为 n/a**，没有人工
+ground truth，历史硬编码标签不能作为真值。机器/样本量有限，下列是审计读数，不是目标。
+
+| 录制产物 | 事件 | 卡位 | 命名 | 弃读 | 覆盖率 | 高置信命名（已标注/错读未知） |
+|---|---:|---:|---:|---:|---:|---:|
+| 6 会话合计 | 73（全 ok） | 155 | 102 | 53 | 65.8% | 20 |
+| 20261115-144032 | 6 | 16 | 16 | 0 | 100% | 6 |
+| 20261128-210207 | 32 | 74 | 24 | 50 | 32.4% | 2 |
+
+- 6 会话 `okAllAbstained=18`、`notOk=0`、`okNoCards=0`；20261128 单独 18/32 个 ok 事件
+  全部弃读。按 `score` 符号：87 卡 template-like、15 卡 neural-like、53 卡 unknown，
+  1 个事件混合正负分（只说明产物里的分值形态，不证明运行引擎）。
+- 录制 `tookMs`（n=73）：p50 69.2ms / p90 145.9ms / p95 341.7ms / p99 546.1ms /
+  max 546.1ms / mean 94.2ms。20261012 的两个旧会话与 20261114 的 14 个 open 样本
+  `<1ms`（0/0.1ms 量级），与 reroll 60–72ms 混在一起；CLI 保留原值并 warning，不能把
+  这组 p50 当正常识别耗时。
+- `--neural` 重跑：73/73 事件配到并解码 native 帧（0 decode 失败，解码合计约 4.2s）；
+  155 卡中 accepted 101、rejected_score 46、rejected_margin 0、no_text 8、error 0、
+  unavailable 0；101 条 accepted 全部走 score≤0 的神经分数量纲。
+- 重跑单卡时延（n=155，不含解码/init/IPC）：p50 7.3ms / p90 9.7ms / p95 10.4ms /
+  p99 15.1ms / max 15.5ms / mean 7.1ms；模型创建约 123ms、预热约 4.9ms（各会话单独
+  创建）。时延是单次本机读数，会随机器与负载波动，只作数量级参考。
+- 重跑 vs 录制（**一致性，不是准确率**）：可比 155 卡，双方都命名 98 且一致 98、分歧 0；
+  录制命名而重跑弃读 4；录制弃读而重跑命名 3；双方弃读 50。重跑是否“更对”没有真值时
+  无法判断。
