@@ -990,7 +990,8 @@ test('账本 FIFO：幽灵 open 被重随报告跳过/销账后，下一面板�
   );
   snap = h.controller.snapshot();
   assert.equal(snap.droppedRecognitions.length, 0, '重随报告合法，应被接受并消费掉幽灵 open');
-  assert.equal(snap.labels.length, 2);
+  // 3 行 = 开面板那行 + **确认换新→旧标签立即失效**那行（2026-12-26 新增）+ 这次重随报告
+  assert.equal(snap.labels.length, 3);
   assert.equal(h.pushes.at(-1)!.labels.length, 2, '重随后仍画 2 张（1001 / 1002）');
 
   // ── 关面板 #1，再开面板 #2（epoch 2）→ 在案 [open#3(epoch 2)]（旧代码会残留幽灵在队头） ──
@@ -1022,6 +1023,213 @@ test('账本 FIFO：幽灵 open 被重随报告跳过/销账后，下一面板�
   assertRowMatchesPush(h, row);
   await h.controller.stop('test');
   assert.equal(stream.stopped, true);
+});
+
+test('单卡刷新：确认换新立即清旧标签；不稳定帧不耗重试额度；稳定帧重试成功后恢复标签', async () => {
+  const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
+  await h.start();
+  const stream = h.capture();
+  const base = synthFingerprint('base');
+  const changed = synthFingerprint('changed');
+
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [recCard(0, 1001, '旧卡 S'), recCard(1, 1002, '旧卡 A'), recCard(2, 1001, '旧卡 S')],
+      fingerprints: [base, base, base],
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 3, '开面板三张都有标签');
+
+  // 等过开面板 settle 窗口，再让卡 1 换新：第 1 帧不稳定，第 2 帧稳定才判定。
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, 1, '变化第一帧还不稳定，不发重随识别');
+  assert.equal(h.pushes.at(-1)!.labels.length, 3, '未稳帧不动标签（也还没判定换新）');
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, 2, '稳定帧发出单卡重随识别');
+  assert.deepEqual(stream.recognizeCalls[1], [0]);
+
+  // 【关键】重认报告还没回来，旧卡 1 的标签就必须失效 —— 绝不能把旧字母挂在新卡上。
+  assert.equal(h.pushes.at(-1)!.labels.length, 2, '检测到换新 → 旧标签立即失效（只留未变的卡 2/3）');
+  assert.equal(lastRow(h).items[0]!.drawn, false);
+  assert.equal(lastRow(h).items[1]!.drawn, true);
+  assert.equal(lastRow(h).items[2]!.drawn, true);
+
+  // 第一次重认：认不出 → 卡 1 不画（不得保留旧标签）；未变的卡 2/3 照常保留。
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0],
+      cards: [recCard(0, null, null)],
+      fingerprints: [changed, base, base],
+      requestId: stream.recognizeRequestIds[1],
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 2, '认不出 → 卡 1 不画（不拿旧标签顶着），卡 2/3 保留');
+  assert.equal(lastRow(h).items[0]!.drawn, false);
+  assert.equal(lastRow(h).items[1]!.drawn, true);
+
+  // 不稳定帧（画面还在动：指纹又变回 base 再变回 changed）→ 不得发重试，也不得消耗重试额度。
+  const callsAfterFail = stream.recognizeCalls.length;
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsAfterFail, '不稳定帧不得发重试');
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsAfterFail, '刚回到稳定内容的第一帧仍不算稳定');
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsAfterFail + 1, '稳定帧才发重试');
+  assert.deepEqual(stream.recognizeCalls.at(-1), [0]);
+
+  // 重试成功 → 新卡标签恢复，并且显示的是新卡的档位。
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0],
+      cards: [recCard(0, 1002, '新卡 A')],
+      fingerprints: [changed, base, base],
+      requestId: stream.recognizeRequestIds.at(-1),
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 3, '稳定帧重试成功后恢复 3 个标签');
+  assert.equal(lastRow(h).items[0]!.tier, 'A');
+  assert.equal(lastRow(h).items[0]!.name, '新卡 A');
+  await h.controller.stop('test');
+});
+
+test('多卡刷新：部分认不出只清那几张，已确认未变的卡保留；认出的新卡照常更新', async () => {
+  const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
+  await h.start();
+  const stream = h.capture();
+  const base = synthFingerprint('base');
+  const changed = synthFingerprint('changed');
+
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [recCard(0, 1001, '旧卡 S'), recCard(1, 1002, '旧卡 A'), recCard(2, 1001, '旧卡 S')],
+      fingerprints: [base, base, base],
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 3);
+
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, changed, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, changed, base] });
+  assert.deepEqual(stream.recognizeCalls.at(-1), [0, 1], '只重认确认换新的卡 1/2');
+
+  // 确认换新的卡 1/2 旧标签立即失效；未变的卡 3 仍画着。
+  assert.equal(h.pushes.at(-1)!.labels.length, 1, '仅未变的卡 3 保留标签');
+  assert.equal(lastRow(h).items[0]!.drawn, false);
+  assert.equal(lastRow(h).items[1]!.drawn, false);
+  assert.equal(lastRow(h).items[2]!.drawn, true);
+
+  // 卡 1 认出新卡（A 档），卡 2 认不出；卡 3 未变 → 保留自己的 S 档。
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0, 1],
+      cards: [recCard(0, 1002, '新卡 A'), recCard(1, null, null)],
+      fingerprints: [changed, changed, base],
+      requestId: stream.recognizeRequestIds.at(-1),
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 2, '卡 1 新标签 + 卡 3 旧标签；卡 2 不画');
+  assert.equal(lastRow(h).items[0]!.tier, 'A');
+  assert.equal(lastRow(h).items[0]!.name, '新卡 A');
+  assert.equal(lastRow(h).items[1]!.drawn, false);
+  assert.equal(lastRow(h).items[2]!.drawn, true);
+  assert.equal(lastRow(h).items[2]!.tier, 'S');
+  assert.equal(h.clears.length, 0, '部分失败不得走整批 clear()');
+  await h.controller.stop('test');
+});
+
+test('重试额度按稳定帧计（最多 3 次）用尽后留空但不锁死：下一轮刷新重新给额度并恢复', async () => {
+  const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
+  await h.start();
+  const stream = h.capture();
+  const base = synthFingerprint('base');
+  const changed = synthFingerprint('changed');
+
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [recCard(0, 1001, '旧卡 S'), recCard(1, 1002, '旧卡 A'), recCard(2, 1001, '旧卡 S')],
+      fingerprints: [base, base, base],
+    }),
+  );
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  // 初次重认：认不出 → 该卡不画（其余卡不动）
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0],
+      cards: [recCard(0, null, null)],
+      fingerprints: [changed, base, base],
+      requestId: stream.recognizeRequestIds.at(-1),
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 2);
+
+  // 3 次稳定帧重试都失败：每次都是稳定帧（上一帧==本帧）→ 才发、才计数。
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const calls = stream.recognizeCalls.length;
+    h.clock.now += 500;
+    stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+    assert.equal(stream.recognizeCalls.length, calls + 1, `第 ${attempt} 次稳定帧重试`);
+    assert.deepEqual(stream.recognizeCalls.at(-1), [0]);
+    stream.emitReport(
+      report({
+        origin: 'reroll',
+        refreshed: [0],
+        cards: [recCard(0, null, null)],
+        fingerprints: [changed, base, base],
+        requestId: stream.recognizeRequestIds.at(-1),
+      }),
+    );
+    assert.equal(h.pushes.at(-1)!.labels.length, 2, '仍不画卡 1，也未误伤卡 2/3');
+  }
+
+  // 额度用尽后再来稳定帧：停在"不画"状态，不无限重试刷屏。
+  const callsExhausted = stream.recognizeCalls.length;
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsExhausted, '额度用尽后不再重发（不锁死）');
+
+  // 下一轮刷新（changed → base）：第一帧还不稳，第二帧稳定 → 重新得到重认机会。
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsExhausted, '新变化的第一帧仍不算稳定');
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsExhausted + 1, '下一轮刷新重新获得重认机会');
+  assert.deepEqual(stream.recognizeCalls.at(-1), [0]);
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0],
+      cards: [recCard(0, 1002, '新卡 A')],
+      fingerprints: [base, base, base],
+      requestId: stream.recognizeRequestIds.at(-1),
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 3, '下一轮认出来 → 标签恢复');
+  assert.equal(lastRow(h).items[0]!.tier, 'A');
+  assert.equal(lastRow(h).items[0]!.name, '新卡 A');
+  await h.controller.stop('test');
 });
 
 test('同形状幽灵（requestId）：幽灵 open(epoch1) 不抢新面板 open(epoch2)，旧报告 stale-panel、新报告照常画出标签', async () => {

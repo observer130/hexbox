@@ -82,7 +82,6 @@ import {
   consumePendingRecognition,
   decideOpenRecognitionRetry,
   decideReportGate,
-  decideRerollRetry,
   findPendingRecognition,
   fingerprintDistance,
   formatApiTraceLine,
@@ -92,10 +91,10 @@ import {
   makeScreenGeometry,
   mergeRefreshedCards,
   panelGateEvidence,
-  releaseRerollRetryBudget,
   reportDropReasonLabel,
   reportFrameSize,
   rerolledCardIndices,
+  stableRerollRetryIndices,
   toScreenTierLabels,
   withLogOffset,
   type AugmentBadgeAlign,
@@ -245,6 +244,14 @@ const API_TRACE = ((): boolean => {
  * 代价（玩家看清三张卡再点刷新远超这个时间），却能挡掉一次白跑的 OCR。
  */
 const REROLL_SETTLE_MS = 600;
+/**
+ * 一轮刷新里，一张卡最多用几次「稳定帧重认」。
+ *
+ * 旧实现只给一次，而且失败后**下一帧**（被翻牌动画带歪的不稳定帧）就重试 →
+ * 一次不稳定帧把额度烧光 → 3 张卡全清、直到面板关都不再显示（v0.4.1 真机）。
+ * 现在重试只在稳定帧发生，并且最多 3 次；仍认不出就留空，下一轮刷新重新计。
+ */
+const REROLL_RETRY_LIMIT = 3;
 
 /** 超过这个年龄的帧直接丢弃（取证阻塞期间的排队帧，画面已过期）。 */
 const STALE_FRAME_MS = 1500;
@@ -965,13 +972,14 @@ export class AugmentController {
   private watchingSinceMs = 0;
   private rerollCount = 0;
   /**
-   * 本块面板里"已经重试过一次"的卡片序号（见 `decision`/`augment-reroll-retry.ts`）。
+   * 本轮刷新里，每张卡**已经真正发出**的「稳定帧重认」次数。
    *
-   * 额度只有一次：刷新后第一次查不到强度 → 保留旧标签并排队重认；
-   * 第二次仍查不到 → 真的清掉那张卡的标签（底线）。
+   * 只在 `flushRerollRetry` 通过 `stableRerollRetryIndices` 的稳定判据、真的
+   * 发出重认时才 +1 —— 不稳定帧只是等，不消耗额度（2026-12-26 真机：旧实现
+   * 一次不稳定帧就把唯一重试烧掉，随后三张卡全部再无标签）。
    */
-  private retriedRerollCards = new Set<number>();
-  /** 排队中的"用稳定帧再认一次"的卡片序号（下一次采样 flush）。 */
+  private rerollRetryAttempts = new Map<number, number>();
+  /** 排队中的"等稳定帧再认一次"的卡片序号。 */
   private pendingRerollRetry: number[] = [];
   /** 这次重认**之前**的基线（单调保护用；只在一次重随判定时短暂有效）。 */
   private lastRerollPreviousBaseline: readonly (AugmentCardFingerprint | null)[] | null = null;
@@ -1428,7 +1436,7 @@ export class AugmentController {
     this.lastFrameFingerprints = null;
     this.lastFrameSize = null;
     this.watchingSinceMs = 0;
-    this.retriedRerollCards.clear();
+    this.rerollRetryAttempts.clear();
     this.pendingRerollRetry = [];
     this.lastRerollPreviousBaseline = null;
     this.lastRerollDetectionFingerprints = null;
@@ -1699,9 +1707,13 @@ export class AugmentController {
     );
     // 面板停留期间的**单卡刷新**检测：指纹来自渲染端（门控分辨率、冻结矩形）。
     // 放在 handleReading 之后：那时状态/边沿已经更新（只在 open 时判）。
+    //
+    // 先记下**本帧之前的上一帧**指纹：maybeDetectReroll 会把 lastFrameFingerprints
+    // 覆盖成这一帧，而 flushRerollRetry 的"稳定帧"判据是「本帧 ≈ 上一帧」。
+    const previousFingerprints = this.lastFrameFingerprints;
     this.maybeDetectReroll(f);
-    // 上一步若判定"刷新后第一次没查出强度"，这里在**下一帧**（稳定帧）补认一次
-    this.flushRerollRetry(f);
+    // 上一步若判定"刷新后没查出强度"，这里只等**稳定帧**再认一次（不稳定帧不耗额度）
+    this.flushRerollRetry(f, previousFingerprints);
   }
 
   /** 门控读数共有逻辑：计数 + 节流/触发 + 边沿处置（流与一次性截屏**同一段**）。 */
@@ -1830,8 +1842,8 @@ export class AugmentController {
       // 基线必须对应"屏幕上画的是哪颗海克斯"那一帧，不能随便取一帧。
       this.baselineFingerprints = null;
       this.lastFrameFingerprints = null;
-      // "重认一次"的额度与排队也是**每块面板各自一份**（绝不许跨面板复用）
-      this.retriedRerollCards.clear();
+      // "稳定帧重认"的额度与排队也是**每块面板各自一份**（绝不许跨面板复用）
+      this.rerollRetryAttempts.clear();
       this.pendingRerollRetry = [];
       this.noFingerprintFrames = 0;
       this.noFingerprintLogged = false;
@@ -2072,80 +2084,41 @@ export class AugmentController {
       // **只替换变化的那几张**：其余卡原样保留；认不出/取不到 → 该卡 augmentId 置 null
       // → 本次推送里它的标签消失（其余两张不受影响）。
       //
-      // ⚠️ 但**第一次失败不清**（真机：标签闪一下又回来 —— 两次 OCR 结果一模一样，
-      // 差别只在"这一次查表查不到"）：给一次重试机会、先保住上一帧的标签，
-      // 用下一张稳定帧再认一次；**第二次仍失败才真的清**（底线，见
-      // `vision/augment-reroll-retry.ts` 与它的单测）。
+      // ⚠️ 2026-12-26 真机修复：旧实现"第一次失败先保留上一帧的标签"等重试，保住的
+      // 正是**上一颗海克斯的档位/名字** —— 它挂在新卡上 = 显示错数据（用户报的
+      // "刷新后标签不跟着变"）。现在旧标签在 `maybeDetectReroll` 确认换新时就已
+      // **立即失效**；这里只按本次重认结果合并：认不出 → **不画那张卡**。
+      // 重认失败只排队等**真正稳定**的帧（`stableRerollRetryIndices`）；不稳定帧不
+      // 消耗重试额度。认出来 → 新标签 + 清掉该卡这一轮计数（下一轮刷新重新计）。
       const refreshed = rep.refreshed ?? [];
-      const before = this.currentCards;
-      const merged = mergeRefreshedCards(before, refreshed, cards);
-      /** 本次"会掉标签"的卡：本来有标签 + 重认后查不到强度。 */
-      const wouldDrop = refreshed.filter((index) => {
-        const hadLabel = lookupAugmentTier(this.tierTable, before[index]?.augmentId ?? null) !== null;
-        const nowNull = lookupAugmentTier(this.tierTable, merged[index]?.augmentId ?? null) === null;
-        return hadLabel && nowNull;
-      });
-      const plan = decideRerollRetry({
-        refreshed,
-        wouldDrop,
-        retried: [...this.retriedRerollCards],
-      });
-      for (const index of plan.retry) this.retriedRerollCards.add(index);
-      this.currentCards =
-        plan.retry.length === 0
-          ? merged
-          : merged.map((c, i) => (plan.retry.includes(i) ? (before[i] ?? c) : c));
-      // ⚠️ **累加**而不是覆盖：两次重随在同一帧内先后被判定时，覆盖会让前一张卡的
-      //    重试被丢掉 → 那张卡会一直挂着**旧字母**（"显示错数据"，绝不允许）。
-      this.pendingRerollRetry = [...new Set([...this.pendingRerollRetry, ...plan.retry])];
-      // 这一次重认**已经落地**的卡（重新有了可画内容、且没在排队重试）→ 归还重试额度。
-      // 同一块面板里同一张卡可能被刷新多轮（录制 20261115-144032 就出现过两轮：
-      // 544.2s 只换卡 2、551.4s 三张全换）；额度不归还的话，第二轮那张卡第一次查不到
-      // 强度就会被直接判 drop → 标签当场消失（用户报的"第二轮出现的卡片不显示标签"）。
-      const resolvedCards = refreshed.filter(
-        (index) =>
-          !plan.retry.includes(index) &&
-          lookupAugmentTier(this.tierTable, this.currentCards[index]?.augmentId ?? null) !== null,
+      const merged = mergeRefreshedCards(this.currentCards, refreshed, cards);
+      this.currentCards = merged;
+      const unresolved = refreshed.filter((index) => merged[index]?.augmentId == null);
+      const retriable = unresolved.filter(
+        (index) => (this.rerollRetryAttempts.get(index) ?? 0) < REROLL_RETRY_LIMIT,
       );
-      if (resolvedCards.length > 0) {
-        this.retriedRerollCards = new Set(
-          releaseRerollRetryBudget([...this.retriedRerollCards], resolvedCards),
-        );
+      this.pendingRerollRetry = [
+        ...new Set([...this.pendingRerollRetry.filter((i) => !refreshed.includes(i)), ...retriable]),
+      ];
+      for (const index of refreshed) {
+        if (merged[index]?.augmentId != null) this.rerollRetryAttempts.delete(index);
       }
       // 真机一眼可判的一行：卡几 → 重认成了什么
       const outcome = refreshed.map((index) => {
-        if (plan.retry.includes(index)) {
-          return `卡${index + 1} → 这次没查出强度（先保留上一帧标签，下一帧用稳定帧再认一次）`;
-        }
-        const c = this.currentCards[index];
+        const c = merged[index];
         const tier = lookupAugmentTier(this.tierTable, c?.augmentId ?? null);
         const pick = lookupAugmentPickRate(this.pickRateTable, c?.augmentId ?? null);
         return (
           `卡${index + 1} → ${tier ?? '不画（认不出/查不到强度）'}` +
           (tier !== null && pick !== null && pick > 0 ? `（选取率 ${(pick * 100).toFixed(1)}%）` : '') +
-          (c?.name ? `（${c.name}）` : '')
+          (c?.name ? `（${c.name}）` : '') +
+          (retriable.includes(index) ? '（没认出 → 等稳定帧再认一次）' : '')
         );
       });
       this.logLine(
         `[augment] 检测到${refreshed.map((i) => `卡${i + 1}`).join('/')} 刷新 → 重新识别` +
           `（${rep.tookMs.toFixed(0)}ms）→ ${outcome.join('，')}`,
       );
-      // **每一次"标签消失"都要有一行原因**（这是用户复现时唯一能定位的线索）：
-      // 重随之后那张卡认不出（识别问题）/ 查不到强度（数据覆盖问题）必须分开写。
-      // 之前那张卡本来就没有标签时不打 —— 别在日志里造出"清空"假事件。
-      //（`retry` 的那些卡这里会把旧值保留着 → `augmentClearReasonForRefreshedCard`
-      //  查到强度非空 → 自动跳过，不会打出假"清空"。）
-      for (const index of refreshed) {
-        const c = this.currentCards[index];
-        const reason = augmentClearReasonForRefreshedCard(
-          c?.augmentId ?? null,
-          lookupAugmentTier(this.tierTable, c?.augmentId ?? null),
-        );
-        if (reason === null) continue;
-        const hadLabel = lookupAugmentTier(this.tierTable, before[index]?.augmentId ?? null) !== null;
-        if (!hadLabel) continue;
-        this.logLine(`[augment] ${augmentClearLogLine(reason, `卡${index + 1}`)}`);
-      }
     } else {
       // 开边沿：整批替换
       this.currentCards = cards;
@@ -2428,8 +2401,8 @@ export class AugmentController {
     this.baselineFingerprints = null;
     this.lastFrameFingerprints = null;
     this.watchingSinceMs = 0;
-    // "重认一次"的额度/排队也随面板一起复位（跨面板复用会让新面板的第一张卡没有额度）
-    this.retriedRerollCards.clear();
+    // "稳定帧重认"的额度/排队也随面板一起复位（跨面板复用会让新面板的第一张卡没有额度）
+    this.rerollRetryAttempts.clear();
     this.pendingRerollRetry = [];
     this.lastRerollPreviousBaseline = null;
     this.lastRerollDetectionFingerprints = null;
@@ -2509,27 +2482,74 @@ export class AugmentController {
       threshold: AUGMENT_REROLL_THRESHOLD,
       pollMs: REROLL_POLL_MS,
     });
+    // 旧标签**立即失效**：已确认换新 → 上一颗海克斯的档位/名字绝不能再挂在这张卡上
+    //（哪怕重认还要等一帧）。只清 changed 这几张，其余卡原样保留。
+    for (const index of changed) {
+      const hadLabel =
+        lookupAugmentTier(this.tierTable, this.currentCards[index]?.augmentId ?? null) !== null;
+      if (hadLabel) {
+        this.logLine(
+          `[augment] ${augmentClearLogLine(
+            augmentClearReasonForRefreshedCard(null, null)!,
+            `卡${index + 1}`,
+          )}`,
+        );
+      }
+    }
+    this.currentCards = mergeRefreshedCards(this.currentCards, changed, []);
+    // 新一轮变化：这些卡上一轮的排队/重试计数作废（新一轮重新给额度）。
+    for (const index of changed) this.rerollRetryAttempts.delete(index);
+    this.pendingRerollRetry = this.pendingRerollRetry.filter((i) => !changed.includes(i));
+    // 马上推一次"空标签"让屏幕上的旧档位消失（重认回来后再画新标签）。
+    // drawTierLabels 从 currentCards 出图 → 此刻 changed 那几张 augmentId 已是 null。
+    this.drawTierLabels({
+      origin: 'reroll',
+      tookMs: 0,
+      rep: {
+        ok: true,
+        reason: '重随确认：旧标签立即失效',
+        cards: [],
+        tookMs: 0,
+        origin: 'reroll',
+        refreshed: [...changed],
+        fingerprints: current,
+      },
+    });
     this.requestRecognition(changed);
   }
 
   /**
-   * 把排队中的"刷新后重认一次"发出去（`decideRerollRetry` 的 `retry` 那一半）。
+   * 把排队中的"等稳定帧再认一次"发出去（`stableRerollRetryIndices` 的用法）。
    *
-   * ⚠️ **等到下一帧、且那一帧有可比指纹时才认**：渲染端只在"面板认定 + 卡片数与
-   * 冻结矩形数一致"的帧上报指纹，而翻牌动画的中间帧会报空数组 —— 所以这个条件
-   * 恰好就是"**画面已经稳定**"（与 `rerolledCardIndices` 的 settle 判据同源）。
-   * 代价：最多晚一个采样周期（`REROLL_POLL_MS`，默认 400ms）出标签。
+   * ⚠️ **必须本帧 ≈ 上一帧（< 阈值）且本帧已成形（非 flat）才发**：渲染端只在
+   * "面板认定 + 卡片数与冻结矩形数一致"的帧上报指纹，翻牌动画的中间帧照样可能
+   * 带着指纹（v0.4.1 真机：`Δh 0.028472` 的翻牌中间帧），上一版只检查"有指纹"就
+   * 立刻重试 → 唯一一次重试被不稳定帧烧掉 → 三张卡全清、直到面板关闭都不再显示。
+   * 现在不稳定帧只等、**不消耗额度**；额度按卡计（`rerollRetryAttempts`），最多
+   * `REROLL_RETRY_LIMIT` 次，认出来/新一轮刷新即清零，下一轮仍可恢复。
    */
-  private flushRerollRetry(f: AugmentFrame): void {
+  private flushRerollRetry(
+    f: AugmentFrame,
+    previous: readonly (AugmentCardFingerprint | null)[] | null,
+  ): void {
     if (this.pendingRerollRetry.length === 0) return;
     if (this.tracker.state !== 'open') return;
     const current = f.fingerprints && f.fingerprints.length > 0 ? f.fingerprints : null;
     if (!current) return;
-    const only = [...this.pendingRerollRetry];
-    this.pendingRerollRetry = [];
+    const only = stableRerollRetryIndices({
+      pending: this.pendingRerollRetry,
+      current,
+      previous,
+      threshold: AUGMENT_REROLL_THRESHOLD,
+    });
+    if (only.length === 0) return; // 还没稳定：排队原样保留，下一帧再看
+    this.pendingRerollRetry = this.pendingRerollRetry.filter((i) => !only.includes(i));
+    for (const index of only) {
+      this.rerollRetryAttempts.set(index, (this.rerollRetryAttempts.get(index) ?? 0) + 1);
+    }
     this.logLine(
-      `[augment] ♻ 刷新后第一次没查出强度 → 用稳定帧再认一次（卡${only.map((i) => i + 1).join('/')}；` +
-        '再失败才清那张卡的标签）',
+      `[augment] ♻ 刷新后没查出强度 → 用稳定帧再认一次（卡${only.map((i) => i + 1).join('/')}；` +
+        '不稳定帧不耗额度）',
     );
     this.requestRecognition(only);
   }
