@@ -171,7 +171,7 @@ test('shouldAdoptReportedBaseline：缺数据时按老行为采信（绝不因�
 });
 
 /* ------------------------------------------------------------------ */
-/* 稳定帧重试：不稳定帧不得发重试（2026-12-26 真机：一次不稳定帧烧光唯一额度） */
+/* 稳定帧重试（设计上的保护）：相邻两帧基本一致才发重试；未用真机逐帧证据证明必要性 */
 /* ------------------------------------------------------------------ */
 
 test('stableRerollRetryIndices：本帧≈上一帧（结构距离 < 阈值）才放行', () => {
@@ -202,7 +202,7 @@ test('stableRerollRetryIndices：缺上一帧/本帧 flat/越界/重复 → 一�
   assert.deepEqual(stableRerollRetryIndices({ pending: [0], current: [b], previous: [] }), []);
   assert.deepEqual(stableRerollRetryIndices({ pending: [2], current: [b], previous: [b] }), []);
   assert.deepEqual(stableRerollRetryIndices({ pending: [0], current: [null], previous: [null] }), []);
-  // 空白帧（flat：std < minStd）不能当稳定信号（翻牌动画里会短暂出现）。
+  // 空白帧（flat：std < minStd）画面未成形，不能当稳定信号。
   assert.deepEqual(
     stableRerollRetryIndices({ pending: [0], current: [fp(PATTERN_A)], previous: [fp(PATTERN_A)], minStd: 50 }),
     [],
