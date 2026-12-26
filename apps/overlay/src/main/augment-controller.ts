@@ -953,6 +953,22 @@ export class AugmentController {
    * 查不到 → 标签上只少那一行（字母照画）。
    */
   private pickRateTable: ReadonlyMap<number, number> = new Map();
+  /**
+   * 身份解析的**代次**：每次真正发起解析 `++`，`resetSession()` 也 `++`。
+   *
+   * ⚠️ `sessionToken` 在 `stop()` 里归零，下一次 `start()` 不给令牌时又拿到同一个号
+   *（1）—— 只比会话令牌的话，上一局还在 `await` 的认英雄结果回来时会被当成
+   *"仍是当前会话"，把上一局的英雄/强度表写进新一局。`await` 返回后先比代次：
+   *   不是最新一次尝试（或已经收工）就整条丢弃，绝不写任何状态。
+   */
+  private identityAttempt = 0;
+  /**
+   * `currentCards` 是哪一块面板的识别结果（对应 `panelEpoch`）。
+   *
+   * 身份解析晚到时"按新表重绘"必须只画**当前面板**已有的识别结果；上一块面板
+   * 留在 `currentCards` 里的旧卡（关闭边沿不清它）绝不能拿来出图。
+   */
+  private currentCardsEpoch = -1;
 
   /* ── 当前这一批卡片与行基准锁 ── */
   private currentCards: readonly RerollCardState[] = [];
@@ -1414,6 +1430,25 @@ export class AugmentController {
 
   /** 每次 `start()` 重建全部跨帧状态（一块新面板、一局新比赛）。 */
   private resetSession(): void {
+    // 跨局：上一局的英雄身份 / 强度表 / 选取率表必须全部清掉 —— 新局还没认出
+    // 英雄之前只能是 champion-unknown（宁可不画），绝不能拿上一局的表画这一局的卡。
+    // 每局英雄可能不同（`view` 里由 `onIdentity` 更新，身份来自 `me`），所以这三样
+    // 都是逐局状态，不是启动一次就定死的常量。
+    this.championId = 0;
+    this.championIdentity = {
+      championId: 0,
+      source: 'none',
+      matchedBy: '',
+      championName: '',
+      championAlias: '',
+      reason: '尚未解析（链路刚启动）',
+    };
+    this.tierTable = new Map();
+    this.pickRateTable = new Map();
+    // 作废上一局所有在途的身份解析（见 identityAttempt 的说明）
+    this.identityAttempt++;
+    // `currentCards` 已清空、面板纪元归零 → 任何"身份晚到重绘"/旧报告都不得出图
+    this.currentCardsEpoch = -1;
     this.apiRows = [];
     this.apiMisses = 0;
     this.apiFallback = false;
@@ -1626,6 +1661,10 @@ export class AugmentController {
    */
   private async refreshTierTable(live: AugmentLiveData | null): Promise<boolean> {
     if (this.championId > 0) return this.tierTable.size > 0;
+    // 这次尝试的代次在第一个 await 之前占下：await 回来后只有"我还是最新一次
+    // 尝试、且还在跑"才允许写身份/强度表 —— resetSession() 与新一轮解析都会 ++，
+    // 上一局迟到的结果自动作废，绝不跨局污染（stop→start 后 sessionToken 会复用）。
+    const attempt = ++this.identityAttempt;
     // ⚠️ 认英雄是**注入**的（缺省 = LCU + 2999 的 `resolveMyChampionIdentity`）：
     //    回放没有 LCU/2999，但会话里存了那一局的身份留档 —— 否则回放会"认不出英雄
     //    → 一张标签都不画"，测出来的就不是"标签对不对"而是"环境有没有"。
@@ -1636,8 +1675,13 @@ export class AugmentController {
           // ⚠️ pixel 模式下 live 为 null，但**不能**因此不查 2999：它是英雄身份的权威来源
           live: live ?? this.liveClient(),
         });
+    if (!this.isRunning || attempt !== this.identityAttempt) return false;
     this.championIdentity = identity;
     if (identity.championId <= 0) {
+      // 认不出本局英雄 → 保持空表（champion-unknown）。绝不能留上一局的表在这儿。
+      this.championId = 0;
+      this.tierTable = new Map();
+      this.pickRateTable = new Map();
       // 明确说清"为什么这次没有标签"——真机排查只看这一行
       this.warnLine(
         `[augment] 未能确定本局英雄（${identity.reason}）→ 不画标签` +
@@ -1661,7 +1705,38 @@ export class AugmentController {
     );
     // 会话录制：把身份留档补写进 `session.json`（回放靠它组强度表）
     this.deps.observer?.onIdentity?.({ id: this.championId, source: identity.source, name: hero });
+    // 识别报告可能先于身份解析回来（那时判了 champion-unknown，一张不画）：现在表
+    // 就绪了、当前面板这批卡的结果还热着 → 立刻按新表重绘，不必等下一次报告。
+    this.redrawLabelsAfterIdentity();
     return this.tierTable.size > 0;
+  }
+
+  /**
+   * 身份解析完成后的补画：面板还开着，且**当前这一块面板**的识别结果已经回来了
+   *（`currentCardsEpoch` 对齐当前 `panelEpoch`，防上一块面板的旧卡被拿来出图）。
+   *
+   * 典型时序（新一局）：开边沿先发识别 → 报告先到、英雄还没认出来 → 判
+   * `champion-unknown` 整批不画 → 随后 `refreshTierTable()` 解析出本局英雄 →
+   * 这里立刻按新表重绘。否则标签要等下一次重随/下一块面板才恢复（真机现象）。
+   */
+  private redrawLabelsAfterIdentity(): void {
+    if (!this.isRunning || this.tracker.state !== 'open') return;
+    if (this.currentCardsEpoch !== this.panelEpoch) return;
+    if (this.currentCards.length === 0) return;
+    this.logLine('[augment] 身份解析完成 → 按本局英雄强度表重绘当前标签');
+    this.drawTierLabels({
+      origin: 'open',
+      tookMs: 0,
+      rep: {
+        ok: true,
+        reason: '身份解析完成 → 按本局英雄强度表重绘',
+        cards: [],
+        tookMs: 0,
+        ...(this.lastFrameSize ?? {}),
+        origin: 'open',
+        fingerprints: [],
+      },
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -2145,6 +2220,9 @@ export class AugmentController {
       // 开边沿：整批替换
       this.currentCards = cards;
     }
+    // 记下当前这批卡属于哪一块面板：身份晚到的"按新表重绘"只允许画当前面板的结果，
+    // 关闭边沿不清 `currentCards`，所以必须靠纪元对齐防上一块面板的旧卡被拿来出图。
+    this.currentCardsEpoch = this.panelEpoch;
 
     // 基线 = 本次识别之后、**当前冻结取样矩形**下的每卡指纹（渲染端一起回传）。
     // 有了它，下一帧起的比对才有"屏幕上是哪颗海克斯"这个参照。

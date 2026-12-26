@@ -62,6 +62,7 @@ const GEOMETRY: AugmentCaptureGeometry = {
 };
 
 const AATROX = 266;
+const GAREN = 86;
 const UNKNOWN_HERO = 999;
 
 function identityOf(championId: number, championName: string): ChampionIdentity {
@@ -103,6 +104,27 @@ function makeBuilds(): ChampionDetailSet {
       makeDetail(AATROX, [
         { rank: 1, augmentId: 1001, level: 'kGold', pickRate: 0.125, tier: 'S' },
         { rank: 2, augmentId: 1002, level: 'kSilver', pickRate: 0.073, tier: 'A' },
+      ]),
+    ],
+  };
+}
+
+/**
+ * 两位英雄（亚托克斯 / 盖伦）的强度表，**同一个 augmentId 档位不同**：
+ * 1001 = 亚托克斯 S / 盖伦 B，1002 = 亚托克斯 A / 盖伦 C。
+ * 跨局测试用它一眼区分"还在用上一局的表"还是"已经用上本局英雄的新表"。
+ */
+function makeTwoHeroBuilds(): ChampionDetailSet {
+  return {
+    meta: { source: 'test', dataDate: '20261218', fetchedAt: '2026-12-18T00:00:00Z', count: 2 },
+    details: [
+      makeDetail(AATROX, [
+        { rank: 1, augmentId: 1001, level: 'kGold', pickRate: 0.125, tier: 'S' },
+        { rank: 2, augmentId: 1002, level: 'kSilver', pickRate: 0.073, tier: 'A' },
+      ]),
+      makeDetail(GAREN, [
+        { rank: 1, augmentId: 1001, level: 'kGold', pickRate: 0.05, tier: 'B' },
+        { rank: 2, augmentId: 1002, level: 'kSilver', pickRate: 0.03, tier: 'C' },
       ]),
     ],
   };
@@ -217,6 +239,8 @@ interface Harness {
 function createHarness(options: {
   readonly trigger: 'api' | 'pixel';
   readonly identity: ChampionIdentity;
+  /** 覆盖认英雄（跨局测试：同一实例每一局返回不同身份，或让解析挂起/迟到）。 */
+  readonly resolveIdentity?: () => Promise<ChampionIdentity>;
   readonly builds: ChampionDetailSet | null;
   readonly liveData?: () => AugmentLiveData;
 }): Harness {
@@ -244,7 +268,7 @@ function createHarness(options: {
     inMatch: () => true,
     now: () => clock.now,
     resolveGeometry: async () => GEOMETRY,
-    resolveIdentity: async () => options.identity,
+    resolveIdentity: options.resolveIdentity ?? (async () => options.identity),
     liveData:
       options.liveData ??
       // refreshTierTable 的缺省注入会求值 `liveClient()`；注入 resolveIdentity 时它拿到的是
@@ -1488,5 +1512,210 @@ test('属性锻造器：中性徽标与海克斯同排不串；纯锻造器面�
   assert.ok(!h.logs.slice(logsBeforeSecondPanel).some((l) => l.includes('不画（认不准）')));
   assertRowMatchesPush(h, row2);
 
+  await h.controller.stop('test');
+});
+
+/* ------------------------------------------------------------------ */
+/* 7) 跨局重置：上一局的英雄 / 强度表不得带进下一局                      */
+/* ------------------------------------------------------------------ */
+
+/** 让挂起的身份解析 / start() 续体跑完（微任务 + 一次 macrotask）。 */
+const flushAsync = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('跨局重置：第二局先清空旧表 → 无身份时不沿用旧档位 → 新英雄解析后按新表画档', async () => {
+  let nextIdentity: ChampionIdentity = identityOf(AATROX, '亚托克斯');
+  const h = createHarness({
+    trigger: 'pixel',
+    identity: identityOf(0, ''),
+    resolveIdentity: async () => nextIdentity,
+    builds: makeTwoHeroBuilds(),
+  });
+
+  // ── 第一局：亚托克斯的 S / A 档正常画出 ──────────────────────────────
+  await h.start();
+  const stream = h.capture();
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [
+        recCard(0, 1001, 'S 档测试卡'),
+        recCard(1, 1002, 'A 档测试卡'),
+        recCard(2, null, null),
+      ],
+    }),
+  );
+  {
+    const row = lastRow(h);
+    assert.equal(itemByIndex(row, 1).tier, 'S');
+    assert.equal(itemByIndex(row, 1).drawn, true);
+    assert.equal(itemByIndex(row, 2).tier, 'A');
+    assert.equal(row.championId, AATROX);
+  }
+  closePanel(h);
+  assert.equal(await h.controller.stop('第一局结束'), true);
+
+  // ── 第二局：同一个控制器实例 start()；此刻还没认出本局英雄 ─────────────
+  nextIdentity = identityOf(0, '');
+  await h.start();
+  {
+    const ch = h.controller.snapshot().champion;
+    assert.equal(ch.championId, 0, '第二局开始后不得残留上一局的 championId');
+    assert.equal(ch.tierCount, 0, '第二局开始后不得残留上一局的强度表');
+    assert.equal(ch.pickRateCount, 0, '第二局开始后不得残留上一局的选取率表');
+  }
+
+  // 没认出本局英雄：上一局亚托克斯的 S / A 绝不能挂到这一局的卡上 → 宁可不画
+  const stream2 = h.capture();
+  openPanel(h);
+  stream2.emitReport(
+    report({ cards: [recCard(0, 1001, 'S 档测试卡'), recCard(1, 1002, 'A 档测试卡')] }),
+  );
+  {
+    const row = lastRow(h);
+    assert.equal(itemByIndex(row, 1).withholdReason, 'champion-unknown', '没认出英雄时不能沿用上一局档位');
+    assert.equal(itemByIndex(row, 2).withholdReason, 'champion-unknown', '没认出英雄时不能沿用上一局档位');
+    assert.equal(itemByIndex(row, 1).tier, null);
+    assert.equal(itemByIndex(row, 2).tier, null);
+    assert.equal(h.pushes.at(-1)!.active, false);
+    assert.deepEqual(h.pushes.at(-1)!.labels, []);
+    assert.ok(row.items.every((i) => i.screen === null));
+    assertRowMatchesPush(h, row);
+  }
+
+  // ── 新局英雄解析出来了（盖伦）→ 按盖伦的新表画，不再用亚托克斯的表 ──────
+  nextIdentity = identityOf(GAREN, '盖伦');
+  closePanel(h);
+  openPanel(h); // 开边沿重试认英雄（真实入口：refreshTierTable(this.live)）
+  await flushAsync();
+  {
+    const ch = h.controller.snapshot().champion;
+    assert.equal(ch.championId, GAREN);
+    assert.equal(ch.name, '盖伦');
+    assert.equal(ch.tierCount, 2, '应换成盖伦的强度表');
+    assert.equal(ch.pickRateCount, 2);
+  }
+  stream2.emitReport(
+    report({ cards: [recCard(0, 1001, 'S 档测试卡'), recCard(1, 1002, 'A 档测试卡')] }),
+  );
+  {
+    const row = lastRow(h);
+    assert.deepEqual(
+      { drawn: itemByIndex(row, 1).drawn, tier: itemByIndex(row, 1).tier, pickRate: itemByIndex(row, 1).pickRate },
+      { drawn: true, tier: 'B', pickRate: 0.05 },
+    );
+    assert.deepEqual(
+      { drawn: itemByIndex(row, 2).drawn, tier: itemByIndex(row, 2).tier, pickRate: itemByIndex(row, 2).pickRate },
+      { drawn: true, tier: 'C', pickRate: 0.03 },
+    );
+    assert.equal(row.championId, GAREN);
+    assert.equal(h.pushes.at(-1)!.labels.length, 2);
+    assertRowMatchesPush(h, row);
+  }
+  await h.controller.stop('test');
+});
+
+test('迟到的上一局身份解析不得写进新一局（stop→start 令牌复用时的代次保护）', async () => {
+  const pending: Array<(id: ChampionIdentity) => void> = [];
+  const h = createHarness({
+    trigger: 'pixel',
+    identity: identityOf(0, ''),
+    resolveIdentity: () =>
+      new Promise<ChampionIdentity>((resolve) => {
+        pending.push(resolve);
+      }),
+    builds: makeTwoHeroBuilds(),
+  });
+
+  // 第一局启动：卡在"认英雄"这一步（解析 Promise 未决）
+  const start1 = h.controller.start(1);
+  await flushAsync();
+  assert.equal(pending.length, 1, '第一局 start() 应在等认英雄');
+
+  // 第一局作废（对局切换），第二局立刻开始 —— 令牌 2，新的解析挂起
+  assert.equal(h.controller.stop('第一局结束', { token: 1 }), true);
+  const start2 = h.controller.start(2);
+  await flushAsync();
+  assert.equal(pending.length, 2, '第二局 start() 应发起新的认英雄');
+
+  // 第一局的旧解析此时才回来（亚托克斯）→ 绝不能被当成新局英雄
+  pending[0]!(identityOf(AATROX, '亚托克斯'));
+  await start1;
+  await flushAsync();
+  {
+    const snap = h.controller.snapshot();
+    assert.equal(snap.champion.championId, 0, '上一局迟到的身份不得写进新一局');
+    assert.equal(snap.champion.tierCount, 0, '上一局迟到的强度表不得写进新一局');
+    assert.equal(snap.running, true, '第二局仍应在跑');
+  }
+
+  // 第二局解析为新英雄 → 正常生效
+  pending[1]!(identityOf(GAREN, '盖伦'));
+  await start2;
+  {
+    const ch = h.controller.snapshot().champion;
+    assert.equal(ch.championId, GAREN);
+    assert.equal(ch.name, '盖伦');
+    assert.equal(ch.tierCount, 2);
+  }
+  await h.controller.stop('test', { token: 2 });
+});
+
+test('第二局身份解析晚于识别报告：解析为新英雄后按新表重绘（不再停在 champion-unknown）', async () => {
+  let nextIdentity: ChampionIdentity = identityOf(AATROX, '亚托克斯');
+  const h = createHarness({
+    trigger: 'pixel',
+    identity: identityOf(0, ''),
+    resolveIdentity: async () => nextIdentity,
+    builds: makeTwoHeroBuilds(),
+  });
+  await h.start();
+  assert.equal(h.controller.snapshot().champion.championId, AATROX);
+  closePanel(h);
+  await h.controller.stop('第一局结束');
+
+  // 第二局：start() 时还没认出英雄
+  nextIdentity = identityOf(0, '');
+  await h.start();
+  const stream = h.capture();
+
+  // 面板打开 → 开边沿重试认英雄（此刻已能认出盖伦）；识别报告先到一步
+  nextIdentity = identityOf(GAREN, '盖伦');
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [
+        recCard(0, 1001, 'S 档测试卡'),
+        recCard(1, 1002, 'A 档测试卡'),
+        recCard(2, null, null),
+      ],
+    }),
+  );
+  {
+    const row = lastRow(h);
+    assert.equal(itemByIndex(row, 1).withholdReason, 'champion-unknown', '报告先到时先按无身份 withhold');
+    assert.equal(h.pushes.at(-1)!.active, false);
+    assert.deepEqual(h.pushes.at(-1)!.labels, []);
+  }
+
+  await flushAsync(); // 身份解析落地 → 用新表重绘当前这批卡
+  {
+    const ch = h.controller.snapshot().champion;
+    assert.equal(ch.championId, GAREN);
+    const row = lastRow(h);
+    assert.deepEqual(
+      { drawn: itemByIndex(row, 1).drawn, tier: itemByIndex(row, 1).tier, pickRate: itemByIndex(row, 1).pickRate },
+      { drawn: true, tier: 'B', pickRate: 0.05 },
+    );
+    assert.deepEqual(
+      { drawn: itemByIndex(row, 2).drawn, tier: itemByIndex(row, 2).tier, pickRate: itemByIndex(row, 2).pickRate },
+      { drawn: true, tier: 'C', pickRate: 0.03 },
+    );
+    assert.equal(itemByIndex(row, 3).withholdReason, 'card-unrecognized');
+    assert.equal(row.championId, GAREN);
+    assert.equal(h.pushes.at(-1)!.active, true);
+    assert.equal(h.pushes.at(-1)!.labels.length, 2);
+    assertRowMatchesPush(h, row);
+    assert.ok(h.logs.some((l) => l.includes('本局英雄 盖伦')));
+  }
   await h.controller.stop('test');
 });
