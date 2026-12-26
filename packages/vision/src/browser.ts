@@ -34,6 +34,8 @@ export * from './augment-label.ts';
 export * from './augment-tier-label.ts';
 // 属性锻造器中性徽标（渲染端 overlay-canvas 只按计划画，纯计算）
 export * from './stat-anvil-label.ts';
+// 已识别但本局英雄暂无官方档位的常规海克斯中性徽标（纯计算）
+export * from './augment-neutral-label.ts';
 // 面板停留期间的**单卡刷新**检测（指纹在渲染端算：只有它拿得到门控画布像素）
 export * from './augment-reroll.ts';
 // 覆盖层画布纯计算（渲染端 overlay-canvas.ts 用它算位图尺寸）

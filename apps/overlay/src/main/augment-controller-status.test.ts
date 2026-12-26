@@ -439,7 +439,7 @@ function itemByIndex(row: AugmentLabelRow, index: number): AugmentLabelItemRow {
 /* 1) 逐卡原因码：与真实推送/不画一致 + 可达性                            */
 /* ------------------------------------------------------------------ */
 
-test('withholdReason 与真实推送/不画逐卡一致：S/A 画出、认不准给出原因、未收录给出原因', async () => {
+test('withholdReason 与真实推送/不画逐卡一致：S/A 画出、认不准不画、未收录画中性徽标', async () => {
   const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
   await h.start();
   const stream = h.capture();
@@ -481,7 +481,7 @@ test('withholdReason 与真实推送/不画逐卡一致：S/A 画出、认不准
   assert.equal(push1.diag, '海克斯强度 2 个：卡1=S 卡2=A 卡3=-');
   assert.ok(h.logs.some((l) => l.includes('不画（认不准）[card-unrecognized]')));
 
-  // ── 第二块面板：强度表非空但卡不在表里 → augment-not-in-table ──────────
+  // ── 第二块面板：强度表非空但卡不在表里 → 已识别海克斯的中性徽标 ──────────
   closePanel(h);
   assert.equal(h.controller.snapshot().panelState, 'closed');
   assert.ok(h.clears.length >= 1, '关边沿必须清标签');
@@ -496,17 +496,58 @@ test('withholdReason 与真实推送/不画逐卡一致：S/A 画出、认不准
   const row2 = lastRow(h);
   const unknown = itemByIndex(row2, 1);
   assert.deepEqual(
-    { drawn: unknown.drawn, reason: unknown.withholdReason, tier: unknown.tier, rect: unknown.rect, screen: unknown.screen },
-    { drawn: false, reason: 'augment-not-in-table', tier: null, rect: null, screen: null },
+    {
+      drawn: unknown.drawn,
+      reason: unknown.withholdReason,
+      neutral: unknown.neutralReason,
+      tier: unknown.tier,
+      pickRate: unknown.pickRate,
+    },
+    {
+      drawn: true,
+      reason: null,
+      neutral: 'augment-not-in-table',
+      tier: null,
+      pickRate: null,
+    },
   );
   assert.equal(unknown.augmentId, 9999);
   assert.equal(unknown.name, '未收录测试卡');
+  assert.ok(unknown.rect !== null, '中性徽标也应带归一化矩形');
+  assert.equal(unknown.screen?.style, 'neutral-hex');
+  assert.equal(unknown.screen?.text, '已识别海克斯');
+  assert.equal(unknown.screen?.subText, '官方表未收录');
+  assert.equal(unknown.screen?.color, '#8b96ad');
+  assert.equal('tier' in unknown.screen!, false, '中性徽标不得带档位字段');
+  assert.equal('pickRate' in unknown.screen!, false, '中性徽标不得带选取率字段');
   assert.equal(itemByIndex(row2, 2).drawn, true);
   assert.equal(itemByIndex(row2, 3).drawn, true);
-  assert.equal(h.pushes.at(-1)!.labels.length, 2);
-  assert.equal(h.pushes.at(-1)!.diag, '海克斯强度 2 个：卡1=- 卡2=S 卡3=A');
+  assert.equal(itemByIndex(row2, 2).neutralReason, null);
+  assert.equal(row2.rowBand?.lockedCards, 2, '中性徽标不进入 rowLock（仍只计 1001/1002 两张档位卡）');
+  assert.equal(h.pushes.at(-1)!.labels.length, 3);
+  assert.equal(
+    h.pushes.at(-1)!.diag,
+    '海克斯强度 2 个，已识别未评级海克斯 1 个：卡1=已识别海克斯 卡2=S 卡3=A',
+  );
+  const unknownPush = h.pushes.at(-1)!.labels.find((l) => l.text === '已识别海克斯');
+  assert.ok(unknownPush, '未收录卡应推送“已识别海克斯”中性标签');
+  assert.equal(unknownPush.style, 'neutral-hex');
+  assert.equal(unknownPush.sub, '官方表未收录');
+  assert.equal(unknownPush.hasData, false);
+  assert.match(unknownPush.tipTitle ?? '', /未收录测试卡/);
+  assert.match((unknownPush.tip ?? []).join(' '), /识别名：未收录测试卡/);
+  assert.match((unknownPush.tip ?? []).join(' '), /未收录/);
+  assert.match((unknownPush.tip ?? []).join(' '), /不显示评级/);
   assertRowMatchesPush(h, row2);
-  assert.ok(h.logs.some((l) => l.includes('不画（该英雄未收录这颗海克斯）[augment-not-in-table]')));
+  assert.ok(
+    h.logs.some(
+      (l) =>
+        l.includes('中性标签：卡1 → 已识别海克斯') &&
+        l.includes('官方表未收录') &&
+        l.includes('augment-not-in-table') &&
+        l.includes('未收录测试卡'),
+    ),
+  );
 
   await h.controller.stop('test');
 });
@@ -531,7 +572,7 @@ test('champion-unknown：未认出本局英雄 → 逐卡给出原因、整批�
   await h.controller.stop('test');
 });
 
-test('tier-table-empty：英雄已认出但 builds 里没有其强度表 → 与“单卡未收录”区分开', async () => {
+test('tier-table-empty：英雄已认出但无强度表 → 已识别海克斯画中性徽标，认不准仍不画', async () => {
   const h = createHarness({ trigger: 'pixel', identity: identityOf(UNKNOWN_HERO, '无数据英雄'), builds: makeBuilds() });
   await h.start();
   openPanel(h);
@@ -540,14 +581,34 @@ test('tier-table-empty：英雄已认出但 builds 里没有其强度表 → 与
   const row = lastRow(h);
   const first = itemByIndex(row, 1);
   assert.deepEqual(
-    { drawn: first.drawn, reason: first.withholdReason, tier: first.tier, screen: first.screen },
-    { drawn: false, reason: 'tier-table-empty', tier: null, screen: null },
+    {
+      drawn: first.drawn,
+      reason: first.withholdReason,
+      neutral: first.neutralReason,
+      tier: first.tier,
+      pickRate: first.pickRate,
+    },
+    { drawn: true, reason: null, neutral: 'tier-table-empty', tier: null, pickRate: null },
   );
+  assert.equal(first.screen?.style, 'neutral-hex');
+  assert.equal(first.screen?.text, '已识别海克斯');
+  assert.equal(first.screen?.subText, '本英雄暂无官方评级');
+  assert.equal(first.screen?.color, '#8b96ad');
+  assert.ok(row.rowBand === null, '没有可画档位的卡 → 不锁整行基准');
   assert.equal(itemByIndex(row, 2).withholdReason, 'card-unrecognized');
-  assert.equal(h.pushes.at(-1)!.active, false);
-  assert.deepEqual(h.pushes.at(-1)!.labels, []);
+  assert.equal(itemByIndex(row, 2).neutralReason, null);
+  assert.equal(h.pushes.at(-1)!.active, true);
+  assert.equal(h.pushes.at(-1)!.labels.length, 1);
+  assert.equal(h.pushes.at(-1)!.labels[0]!.style, 'neutral-hex');
+  assert.equal(
+    h.pushes.at(-1)!.diag,
+    '海克斯强度 0 个，已识别未评级海克斯 1 个：卡1=已识别海克斯 卡2=-',
+  );
   assertRowMatchesPush(h, row);
-  assert.ok(h.logs.some((l) => l.includes('[tier-table-empty]')));
+  assert.ok(
+    h.logs.some((l) => l.includes('中性标签：卡1 → 已识别海克斯') && l.includes('tier-table-empty')),
+  );
+  assert.ok(h.logs.some((l) => l.includes('不画（认不准）[card-unrecognized]')));
   await h.controller.stop('test');
 });
 
@@ -670,13 +731,17 @@ test('多帧纪律：1 帧 found 不开、2 帧才开；2 帧 not-found 不关�
   );
   const rowB = lastRow(h);
   assert.equal(rowB.rowBand?.justLocked, true, '新面板必须重新锁整行');
-  assert.equal(rowB.rowBand?.lockedCards, 2, '本报告可画 2 张（1002 / 1001），锁只计可画的卡');
+  assert.equal(
+    rowB.rowBand?.lockedCards,
+    2,
+    '整行基准只计有档位的 2 张（1002 / 1001）；未收录卡走中性徽标，不进 rowLock',
+  );
   assert.deepEqual(
-    rowB.items.map((i) => [i.augmentId, i.drawn, i.withholdReason]),
+    rowB.items.map((i) => [i.augmentId, i.drawn, i.withholdReason, i.neutralReason]),
     [
-      [1002, true, null],
-      [9999, false, 'augment-not-in-table'],
-      [1001, true, null],
+      [1002, true, null, null],
+      [9999, true, null, 'augment-not-in-table'],
+      [1001, true, null, null],
     ],
   );
   // 与上一行相比，能画的卡（1002/1001）基准 y/h 同一面板内一致；行内三卡共享同一条 band
@@ -684,11 +749,16 @@ test('多帧纪律：1 帧 found 不开、2 帧才开；2 帧 not-found 不关�
   assert.notEqual(rowA.rowBand!.lockedAtMs, 0);
   assertRowMatchesPush(h, rowB);
   const drawnB = rowB.items.filter((i) => i.drawn);
-  assert.equal(drawnB.length, 2);
-  const ys = drawnB.map((i) => i.screen!.y);
-  assert.equal(ys[0], ys[1], '同一行内画出的标签共享同一整行基准 y');
-  const hs = drawnB.map((i) => i.screen!.h);
-  assert.equal(hs[0], hs[1], '同一行内画出的标签共享同一框高');
+  assert.equal(drawnB.length, 3, '两张档位标签 + 一张“已识别海克斯”中性徽标');
+  const tierDrawn = drawnB.filter((i) => i.screen?.style === 'tier');
+  assert.equal(tierDrawn.length, 2);
+  const ys = tierDrawn.map((i) => i.screen!.y);
+  assert.equal(ys[0], ys[1], '同一行内档位标签共享同一整行基准 y');
+  const hs = tierDrawn.map((i) => i.screen!.h);
+  assert.equal(hs[0], hs[1], '同一行内档位标签共享同一框高');
+  const neutralDrawn = drawnB.find((i) => i.augmentId === 9999)!;
+  assert.equal(neutralDrawn.screen?.style, 'neutral-hex');
+  assert.notEqual(neutralDrawn.screen!.y, ys[0], '中性徽标在自己的底部空白区，不参与整行基准');
 
   await h.controller.stop('test');
 });

@@ -213,9 +213,10 @@ function draw(msg: VisionMsg): void {
       continue;
     }
 
-    if (plan.style === 'stat-anvil') {
-      // 属性锻造器中性徽标：两行都居中（与 `label` 的右上角小字不同），
-      // 颜色/锚点/字号全部来自 `labelBoxPlan()`，这里只负责按计划画。
+    if (plan.style === 'stat-anvil' || plan.style === 'neutral-hex') {
+      // 两行中性徽标（属性锻造器 / 已识别但暂无官方档位的海克斯）：两行都居中
+      // （与 `label` 的右上角小字不同），颜色/锚点/字号全部来自 `labelBoxPlan()`，
+      // 这里只负责按计划画，不自行拼文案/选色。
       ctx.fillStyle = plan.accentColor;
       ctx.textBaseline = plan.textBaseline;
       ctx.textAlign = 'center';
