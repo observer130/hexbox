@@ -68,8 +68,8 @@ pnpm dev:web                                  # http://localhost:5273
 
 `pnpm check:docs` → `pnpm typecheck` → `pnpm test` → `pnpm build` (CI runs the same on
 `windows-latest`). Node's built-in runner; `pnpm --filter @hexbox/core test` is faster.
-**Keep them green and add tests for new behavior.** Current: **1370** — core 53 /
-vision 809 / lcu 147 / overlay 144 / provider-communitydragon 16 / provider-tencent 50 /
+**Keep them green and add tests for new behavior.** Current: **1379** — core 53 /
+vision 815 / lcu 147 / overlay 147 / provider-communitydragon 16 / provider-tencent 50 /
 data-store 31 / data-cli 82 / web 38 (`pnpm test` is the source of truth; the overlay's
 Electron runtime is not testable — its tests cover replay-safe parts and the self-test
 scenario logic only). `pnpm typecheck` also checks `scripts/*.mts`
