@@ -6,13 +6,14 @@
 ## 为什么不是"完整 PaddleOCR 流程"
 
 卡面名字的**几何已知**（`augmentNameBandRect` 直接裁名字带），而且名字是**闭集**
-（`data/dataset.json` 的 239 个 hextech）。所以：
+（`data/dataset.json` 的 239 个 hextech，另有实拍的 9 个「属性锻造器」碎片名只用于中性提示，不写入 dataset / 强度表 / 排名）。所以：
 
 - 不跑检测/方向分类模型（PP-OCR 的 det/cls）：省 ~5MB 和一次检测抖动；
 - 只跑 **PP-OCRv5 mobile 中文 recognizer**（ONNX，15.9MB）；
-- 解码不是"识别成字符串再模糊匹配"，而是对 239 个候选名逐个算 **CTC 对数似然**，
+- 解码不是"识别成字符串再模糊匹配"，而是对 239 个海克斯候选名（外加 9 个属性锻造器白名单名）逐个算 **CTC 对数似然**，
   取最高分并检查与第二名的分差（`augment-ocr-neural.ts` 的 `resolveNeuralName`）。
-  这样不会输出图鉴里不存在的名字，也天然把结果映射到 `augmentId`。
+  这样不会输出图鉴里不存在的名字，也天然把海克斯结果映射到 `augmentId`；锻造器只带
+  `kind: 'stat-anvil'` 与 `augmentId: null`，渲染端用独立的中性标签，不冒充海克斯档位。
 
 ## 预处理（真机标定的关键）
 
