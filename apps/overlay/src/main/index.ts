@@ -1990,6 +1990,10 @@ async function loadNameLibrary(): Promise<void> {
         championId: t.championId,
         size: t.size,
         gray: denormalizeToGray(t.norm, t.size),
+        // name / alias 把同一英雄的基础/变体 ID 模板归为一组：它们同分时不能
+        // 互相充当「第二名」把区分度校验打成不通过（否则这 8 个英雄永远不显示）。
+        name: t.name,
+        alias: t.alias,
       })),
     );
     console.log(
