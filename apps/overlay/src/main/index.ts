@@ -667,11 +667,11 @@ async function recognizeAugmentNames(
   }
   // 闭集 = 海克斯 239 条 ∪ 实拍的 9 个属性锻造器名字。锻造器只在识别词表里，
   // 没有伪 augmentId，也不写入 dataset / 强度表 / 排名。
-  const names = [
-    ...(dataset?.hextechs ?? []).map((h) => ({ augmentId: h.id, name: h.name })),
-    ...STAT_ANVIL_LEXICON_NAMES,
-  ];
-  if (names.length === 0) throw new Error('数据未就绪（dataset.hextechs 为空）');
+  // ⚠️ 数据就绪判断只看海克斯图鉴：不能因为白名单恒有 9 条，就在 dataset 为空时
+  // 把只认锻造器的半残词表初始化出来（那会让所有正常海克斯都识别失败）。
+  const hextechNames = (dataset?.hextechs ?? []).map((h) => ({ augmentId: h.id, name: h.name }));
+  if (hextechNames.length === 0) throw new Error('数据未就绪（dataset.hextechs 为空）');
+  const names = [...hextechNames, ...STAT_ANVIL_LEXICON_NAMES];
   if (neuralOcr === null) {
     const nativeDir = nativeRuntimeDir();
     neuralOcr = createNeuralAugmentOcr({
