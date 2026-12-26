@@ -882,10 +882,14 @@ app.whenReady().then(async () => {
         'pixel 模式：cadence.share.idle 越高越省；active 占比异常高说明有假阳性在反复升频。',
         'api 模式：常态应**一帧不取**（openEdges 只应出现在死亡触发的窗口内）；配合 api-trigger.csv 复盘。',
         'labels.events：每张卡的 tier 与 pickRate 都来自该英雄的 augment_json_irank；augmentId 为 null' +
-          '（认不准）或查不到 tier 的卡**不画**，items[].drawn 会是 false，' +
+          '（认不准）或未认出本局英雄的卡**不画**，items[].drawn 会是 false，' +
           'items[].withholdReason 给出机器可读原因（card-unrecognized / champion-unknown / ' +
-    'tier-table-empty / augment-not-in-table / coordinates-unavailable）；' +
+          'tier-table-empty / augment-not-in-table / coordinates-unavailable）；' +
           'withholdReason === null ⇔ 这张卡真的进了屏幕推送（drawn === true）。' +
+          '已识别常规海克斯（augmentId 非 null 且 name 非空）但本局英雄官方强度表为空/未收录时，' +
+          '改画「已识别海克斯」灰蓝中性徽标：items[].neutralReason 非 null（withholdReason 为 null）、' +
+          'tier 与 pickRate 为 null，不显示档位/选取率；认不准与英雄未知仍不画；' +
+          '属性锻造器仍走原中性徽标（neutralReason 为 null）。' +
           '（旧产物没有该字段；drawn 在旧产物里只表示"进了标签层"，几何未就绪时也会是 true。）',
         'droppedRecognitions：被报告门控弃权的识别回执（reason: session-stopped / unattributed / ' +
           'panel-closed / stale-panel）—— 它们不进 recognized、不更新任何状态机、不清标签也不推标签；' +
@@ -946,13 +950,15 @@ app.whenReady().then(async () => {
       );
       const rerollEvents = snap.labels.filter((e) => e.origin === 'reroll');
       const withheld = labelItems.filter((i) => i.withholdReason !== null);
+      const neutral = labelItems.filter((i) => i.neutralReason !== null);
       const withheldBy = new Map<string, number>();
       for (const i of withheld) {
         const key = i.withholdReason as string;
         withheldBy.set(key, (withheldBy.get(key) ?? 0) + 1);
       }
       console.log(
-        `强度标签：${labelItems.filter((i) => i.withholdReason === null).length} 张画了（共 ${labelItems.length} 张卡）` +
+        `标签：${labelItems.filter((i) => i.withholdReason === null).length} 张画了（共 ${labelItems.length} 张卡）` +
+          (neutral.length > 0 ? `、其中 ${neutral.length} 张是「已识别海克斯」中性徽标` : '') +
           (withheld.length > 0
             ? `、${withheld.length} 张未画（${[...withheldBy].map(([k, n]) => `${k}×${n}`).join(' / ')}）`
             : '') +

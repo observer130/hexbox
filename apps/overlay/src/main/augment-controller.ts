@@ -61,6 +61,8 @@ import {
   AUGMENT_CLEAR_REASONS,
   AUGMENT_CLOSE_CONFIRM_MS,
   AUGMENT_REROLL_THRESHOLD,
+  AUGMENT_NEUTRAL_LABEL_SUBTEXTS,
+  AUGMENT_NEUTRAL_LABEL_TEXT,
   STAT_ANVIL_LABEL_SUBTEXT,
   STAT_ANVIL_LABEL_TEXT,
   advanceRerollBaseline,
@@ -75,7 +77,6 @@ import {
   augmentStopClearsLabels,
   augmentTierLabelsLocked,
   augmentTierTable,
-  augmentWithholdReason,
   augmentWithholdReasonLabel,
   createAugmentTrigger,
   createCadencePolicy,
@@ -92,13 +93,17 @@ import {
   lookupAugmentTier,
   makeScreenGeometry,
   mergeRefreshedCards,
+  neutralHexLabelTip,
+  neutralHexLabels,
   panelGateEvidence,
   reportDropReasonLabel,
   reportFrameSize,
   rerolledCardIndices,
+  resolveAugmentLabel,
   statAnvilLabelTip,
   statAnvilLabels,
   stableRerollRetryIndices,
+  toScreenNeutralHexLabels,
   toScreenStatAnvilLabels,
   toScreenTierLabels,
   withLogOffset,
@@ -106,6 +111,7 @@ import {
   type AugmentBadgeSize,
   type AugmentClearReason,
   type AugmentCardFingerprint,
+  type AugmentNeutralReason,
   type AugmentSessionFramePayload,
   type AugmentWithholdReason,
   type CadenceMode,
@@ -119,6 +125,7 @@ import {
   type ReportDropReason,
   type RerollCardState,
   type ScreenStatAnvilLabel,
+  type ScreenNeutralHexLabel,
   type ScreenAugmentTierLabel,
   // 悬停提示框文案（纯函数；海克斯那条的口径说明在 vision 里单测锁死）
   augmentTierLabelTip,
@@ -396,6 +403,9 @@ export interface AugmentRecognizedRow {
  *   · 否则 `withholdReason` 是稳定的机器可读原因码（`vision/augment-withhold-reason.ts`），
  *     优先级：`card-unrecognized` > `champion-unknown` > `tier-table-empty` >
  *     `augment-not-in-table` > `coordinates-unavailable`。
+ *   · `neutralReason` 非 null ⇔ 本次画的是“已识别常规海克斯、但当前英雄暂无官方
+ *     档位”的中性徽标（此时 `withholdReason === null`、`tier === null`、
+ *     `pickRate === null`）；旧的 withhold 原因码含义不变。
  * `rect` / `screen` 是"**有可画内容时**算出的矩形"：`screen` 只在真的推送了才有值；
  * `drawn` 的语义是**屏幕上真的画了**（旧实现只看 `labels`，缺帧尺寸/几何时
  * `drawn:true` 而屏幕空白，正是 P0 要修的可观测性缺口）。
@@ -410,14 +420,19 @@ export interface AugmentLabelItemRow {
   readonly drawn: boolean;
   /** `null` = 真的推送了；否则为没画的机器可读原因码。 */
   readonly withholdReason: AugmentWithholdReason | null;
+  /** 非 `null` ⇔ 本次画了“已识别海克斯但当前英雄无官方档位”的中性徽标。 */
+  readonly neutralReason: AugmentNeutralReason | null;
   /** 标签矩形（截屏归一化）。 */
   readonly rect: Rect | null;
-  /** 屏幕逻辑坐标（DIP）；算不出为 null。强度徽标与属性锻造器中性徽标二选一。 */
+  /** 屏幕逻辑坐标（DIP）；算不出为 null。强度徽标 / 属性锻造器 / 已识别未评级中性徽标三选一。 */
   readonly screen: ScreenAugmentLabel | null;
 }
 
-/** 屏幕逻辑坐标下的可画标签：海克斯强度评级 OR 属性锻造器中性徽标（互斥）。 */
-export type ScreenAugmentLabel = ScreenAugmentTierLabel | ScreenStatAnvilLabel;
+/** 屏幕逻辑坐标下的可画标签：海克斯强度评级 OR 属性锻造器 OR 已识别未评级海克斯（互斥）。 */
+export type ScreenAugmentLabel =
+  | ScreenAugmentTierLabel
+  | ScreenStatAnvilLabel
+  | ScreenNeutralHexLabel;
 
 /** 本帧用的整排行基准（一块面板里所有事件必须逐位相同）。 */
 export interface AugmentLabelRowBandRow {
@@ -2320,27 +2335,38 @@ export class AugmentController {
       readonly tier: string | null;
       readonly pickRate: number | null;
       readonly withholdReason: AugmentWithholdReason | null;
+      readonly neutralReason: AugmentNeutralReason | null;
     }[] = [];
     for (const [i, c] of this.currentCards.entries()) {
       const isStatAnvil = c.kind === 'stat-anvil';
       const tier = isStatAnvil ? null : lookupAugmentTier(this.tierTable, c.augmentId);
       const pick = isStatAnvil ? null : lookupAugmentPickRate(this.pickRateTable, c.augmentId);
-      const withholdReason = augmentWithholdReason({
+      const { withholdReason, neutralReason } = resolveAugmentLabel({
         augmentId: c.augmentId,
         kind: c.kind,
+        name: c.name,
         championKnown,
         tierTableSize,
         tier,
         frameSize,
         geometryReady,
       });
-      verdicts.push({ tier, pickRate: pick, withholdReason });
+      verdicts.push({ tier, pickRate: pick, withholdReason, neutralReason });
       if (withholdReason === null) {
         if (isStatAnvil) {
           // 中性标签：无档位、无选取率、无百分比；日志也只陈述类别与「非海克斯」。
           this.logLine(
             `[augment] 中性标签：卡${i + 1} → ${STAT_ANVIL_LABEL_TEXT}` +
               `（${STAT_ANVIL_LABEL_SUBTEXT}；无官方强度/选取率数据，不显示评级）` +
+              (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
+          );
+        } else if (neutralReason !== null) {
+          // 已识别的常规海克斯，但当前英雄官方表为空 / 未收录：只画中性徽标。
+          // 文案里没有档位字母/百分比/选取率，日志里原因码照实写出。
+          this.logLine(
+            `[augment] 中性标签：卡${i + 1} → ${AUGMENT_NEUTRAL_LABEL_TEXT}` +
+              `（${AUGMENT_NEUTRAL_LABEL_SUBTEXTS[neutralReason]}；${neutralReason}；` +
+              '无官方强度/选取率数据，不显示评级）' +
               (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
           );
         } else {
@@ -2359,6 +2385,10 @@ export class AugmentController {
             ? `（档位 ${tier} 已查出，缺屏幕坐标）`
             : isStatAnvil && withholdReason === 'coordinates-unavailable'
               ? '（中性标签已认出，缺屏幕坐标）'
+              : withholdReason === 'coordinates-unavailable' &&
+                  c.augmentId !== null &&
+                  (c.name ?? '').trim() !== ''
+                ? '（中性标签已认出，缺屏幕坐标）'
               : '';
         this.logLine(
           `[augment] 标签：卡${i + 1} → 不画（${augmentWithholdReasonLabel(withholdReason)}）` +
@@ -2367,18 +2397,30 @@ export class AugmentController {
         );
       }
     }
+    // 已识别的常规海克斯、但当前英雄暂无官方档位：独立于 rowLock / 档位表 / 选取率，
+    // 只按上面逐卡判定的 `neutralReason` 生成“已识别海克斯”中性徽标。
+    const neutralLabels = neutralHexLabels(
+      this.currentCards,
+      verdicts.map((v) => v.neutralReason),
+    );
     const perCard = this.currentCards.map((_, i) => {
       const verdict = verdicts[i];
       const card = this.currentCards[i];
       const drawnText =
-        card?.kind === 'stat-anvil' ? STAT_ANVIL_LABEL_TEXT : (verdict?.tier ?? '-');
+        card?.kind === 'stat-anvil'
+          ? STAT_ANVIL_LABEL_TEXT
+          : verdict?.neutralReason !== null && verdict?.neutralReason !== undefined
+            ? AUGMENT_NEUTRAL_LABEL_TEXT
+            : (verdict?.tier ?? '-');
       return `卡${i + 1}=${verdict?.withholdReason === null ? drawnText : '-'}`;
     });
 
     // 2) 换屏幕逻辑坐标（与 S2 同一套几何：截屏可能是显示器快照）
     let screenLabels: ScreenAugmentTierLabel[] = [];
     let screenAnvilLabels: ScreenStatAnvilLabel[] = [];
-    const hasAnyLabels = labels.length > 0 || anvilLabels.length > 0;
+    let screenNeutralLabels: ScreenNeutralHexLabel[] = [];
+    const hasAnyLabels =
+      labels.length > 0 || anvilLabels.length > 0 || neutralLabels.length > 0;
     if (hasAnyLabels && width > 0 && height > 0 && geo) {
       const { geo: captureGeo, kind, estimated } = makeScreenGeometry(
         { width, height },
@@ -2391,6 +2433,7 @@ export class AugmentController {
       );
       screenLabels = toScreenTierLabels(labels, captureGeo);
       screenAnvilLabels = toScreenStatAnvilLabels(anvilLabels, captureGeo);
+      screenNeutralLabels = toScreenNeutralHexLabels(neutralLabels, captureGeo);
       const screenParts = [
         ...screenLabels.map(
           (s) =>
@@ -2398,6 +2441,11 @@ export class AugmentController {
             (s.subText !== '' ? `「${s.subText}」` : ''),
         ),
         ...screenAnvilLabels.map(
+          (s) =>
+            `${s.text}@(${s.x.toFixed(0)},${s.y.toFixed(0)}) ${s.w.toFixed(0)}x${s.h.toFixed(0)}` +
+            `「${s.subText}」`,
+        ),
+        ...screenNeutralLabels.map(
           (s) =>
             `${s.text}@(${s.x.toFixed(0)},${s.y.toFixed(0)}) ${s.w.toFixed(0)}x${s.h.toFixed(0)}` +
             `「${s.subText}」`,
@@ -2455,16 +2503,35 @@ export class AugmentController {
           style: s.style,
           ...statAnvilLabelTip(),
         })),
+        // 已识别但当前英雄暂无官方档位的常规海克斯：灰蓝中性徽标（无档位/无选取率）。
+        ...screenNeutralLabels.map((s) => ({
+          x: s.x,
+          y: s.y,
+          w: s.w,
+          h: s.h,
+          text: s.text,
+          sub: s.subText,
+          hasData: false,
+          color: s.color,
+          style: s.style,
+          ...neutralHexLabelTip({ name: s.name, reason: s.reason }),
+        })),
       ];
+      const diagPrefix =
+        [
+          `海克斯强度 ${screenLabels.length} 个`,
+          ...(screenNeutralLabels.length > 0
+            ? [`已识别未评级海克斯 ${screenNeutralLabels.length} 个`]
+            : []),
+          ...(screenAnvilLabels.length > 0
+            ? [`${STAT_ANVIL_LABEL_TEXT} ${screenAnvilLabels.length} 个`]
+            : []),
+        ].join('，') + '：';
       this.deps.labels?.push(
         {
           active: labelMsgs.length > 0,
           labels: labelMsgs,
-          diag:
-            (screenAnvilLabels.length === 0
-              ? `海克斯强度 ${screenLabels.length} 个：`
-              : `海克斯强度 ${screenLabels.length} 个，${STAT_ANVIL_LABEL_TEXT} ${screenAnvilLabels.length} 个：`) +
-            perCard.join(' '),
+          diag: diagPrefix + perCard.join(' '),
         },
         geo.display,
       );
@@ -2514,16 +2581,20 @@ export class AugmentController {
           drawn:
             geo !== null &&
             (screenLabels.some((s) => s.augmentId === c.augmentId) ||
-              screenAnvilLabels.some((s) => s.cardIndex === i)),
+              screenAnvilLabels.some((s) => s.cardIndex === i) ||
+              screenNeutralLabels.some((s) => s.cardIndex === i)),
           // `null` = 本次真的推送了这张卡；否则是没画的机器可读原因（优先级见模块头）。
           withholdReason: verdict?.withholdReason ?? null,
+          neutralReason: verdict?.neutralReason ?? null,
           rect:
             labels.find((l) => l.augmentId === c.augmentId)?.rect ??
             anvilLabels.find((l) => l.cardIndex === i)?.rect ??
+            neutralLabels.find((l) => l.cardIndex === i)?.rect ??
             null,
           screen:
             screenLabels.find((s) => s.augmentId === c.augmentId) ??
             screenAnvilLabels.find((s) => s.cardIndex === i) ??
+            screenNeutralLabels.find((s) => s.cardIndex === i) ??
             null,
         };
       }),
