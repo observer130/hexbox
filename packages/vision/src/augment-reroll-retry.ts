@@ -23,10 +23,26 @@
  *
  * ⚠️ 本文件必须保持**浏览器安全**（渲染端 worker 会 import 同族模块）：
  * 只依赖纯计算，不碰 Electron / fs。
+ *
+ * ── 2026-12-26 真机再判（v0.4.1）──────────────────────────────────────────
+ *
+ * 上面的"先保留上一帧的标签"是**错的**：保住的正是上一颗海克斯的档位/名字，它
+ * 挂在新卡上 = 显示错数据（用户报的"刷新后标签不跟着变"）。现在控制器
+ * （`augment-controller.ts`）在确认换新时就立即清掉旧标签、认不出就不画那张卡；
+ * 重试也不再是"下一帧有指纹就发"（那会被翻牌动画的中间帧烧掉），而是
+ * `stableRerollRetryIndices` —— **本帧与上一帧基本一致且已成形**才发，每张卡
+ * 一轮最多 `REROLL_RETRY_LIMIT` 次。`decideRerollRetry` / `releaseRerollRetryBudget`
+ * 仅作为旧的一次性额度判据保留（有单测锁住语义），控制器已不再调用。
  */
 
-import { fingerprintDistance, type AugmentCardFingerprint } from './augment-reroll.ts';
+import {
+  AUGMENT_REROLL_THRESHOLD,
+  fingerprintDistance,
+  fingerprintIsFlat,
+  type AugmentCardFingerprint,
+} from './augment-reroll.ts';
 
+/** @deprecated 控制器已改用 `stableRerollRetryIndices`（旧标签立即失效，不再保留）。 */
 export interface RerollRetryInput {
   /** 本帧被重认的卡片序号（渲染端 `RecognizedReport.refreshed`）。 */
   readonly refreshed: readonly number[];
@@ -40,6 +56,7 @@ export interface RerollRetryInput {
   readonly retried: readonly number[];
 }
 
+/** @deprecated 见 `RerollRetryInput`。 */
 export interface RerollRetryDecision {
   /** 现在就按"掉标签"处理（= 已经重试过一次，底线在此）。 */
   readonly drop: readonly number[];
@@ -56,6 +73,7 @@ export interface RerollRetryDecision {
  * 不在 `wouldDrop` 里的卡（认得出、有强度）不参与：它们的标签照常更新。
  * 越界/重复/非整数序号忽略（一次坏数据不许把整批标签搞乱）。
  */
+/** @deprecated 控制器已改用 `stableRerollRetryIndices`（旧标签立即失效，不再保留）。 */
 export function decideRerollRetry(input: RerollRetryInput): RerollRetryDecision {
   const retried = new Set(input.retried);
   const drop: number[] = [];
@@ -149,4 +167,55 @@ export function shouldAdoptReportedBaseline(input: RerollBaselineInput): boolean
     return worst;
   };
   return worstTo(detection) <= worstTo(previous);
+}
+
+/* ------------------------------------------------------------------ */
+/* 重试必须等「真正稳定」的帧（2026-12-26 真机：不稳定帧把重试额度烧光）     */
+/* ------------------------------------------------------------------ */
+
+export interface RerollStableRetryInput {
+  /** 排队等待重认的卡片序号。 */
+  readonly pending: readonly number[];
+  /** 本帧指纹。 */
+  readonly current: readonly (AugmentCardFingerprint | null)[] | null | undefined;
+  /** 上一帧指纹（没有就没有"稳定"可言）。
+   *
+   * "稳定"的判据与 `rerolledCardIndices` 的 settle 判据同源：
+   * 本帧已成形（非 flat）且与上一帧的结构距离 **< 阈值**。
+   */
+  readonly previous: readonly (AugmentCardFingerprint | null)[] | null | undefined;
+  readonly threshold?: number;
+  readonly minStd?: number;
+}
+
+/**
+ * 从 `pending` 里挑出**这一帧可以安全重试**的卡（升序、去重）。
+ *
+ * ⚠️ 真机日志の失败链（v0.4.1，`[+48.5s]` 一次三卡刷新）：
+ *   48.5s 检测到换新 → 48.6s 第一次重认失败 → 48.9s 重试（仍是被翻牌动画
+ *   带歪的帧）→ 49.0s 仍认不出 → 判 drop → 三张标签全清、面板到 52.1s 关闭前
+ *   一直空着。重试只隔了一个"有指纹的帧"，那个帧并不稳定；一次不稳定帧就把
+ *   **唯一**的重试机会烧掉了，之后的稳定帧再没有额度可用。
+ *
+ * 所以：**只有本帧与上一帧基本一致（`< threshold`）且本帧已成形（非 flat）
+ * 才放行**；不稳定帧只等，不消耗额度（`pending` 原样保留，由调用方等下一帧）。
+ * 缺上一帧 / 缺本帧 / 越界 / 非整数的序号一律不重试（宁可再等一帧）。
+ */
+export function stableRerollRetryIndices(input: RerollStableRetryInput): number[] {
+  const { pending, current, previous } = input;
+  if (!current || !previous || current.length === 0 || previous.length === 0) return [];
+  const threshold = input.threshold ?? AUGMENT_REROLL_THRESHOLD;
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const index of pending) {
+    if (!Number.isInteger(index) || index < 0 || seen.has(index)) continue;
+    seen.add(index);
+    const now = current[index] ?? null;
+    const before = previous[index] ?? null;
+    if (!now || !before) continue;
+    if (fingerprintIsFlat(now, { minStd: input.minStd })) continue;
+    if (fingerprintDistance(before, now) >= threshold) continue;
+    out.push(index);
+  }
+  return out.sort((a, b) => a - b);
 }
