@@ -530,6 +530,7 @@ import {
   type GrayNameBand,
   type PreparedTemplate,
   type VisibleState,
+  STAT_ANVIL_LEXICON_NAMES,
 } from '@hexbox/vision';
 import {
   canonicalChampionId,
@@ -664,7 +665,12 @@ async function recognizeAugmentNames(
   if (mode === '0' || mode === 'off' || mode === 'false' || mode === 'template') {
     throw new Error('神经网络 OCR 已由 HEXBOX_OCR 关闭');
   }
-  const names = (dataset?.hextechs ?? []).map((h) => ({ augmentId: h.id, name: h.name }));
+  // 闭集 = 海克斯 239 条 ∪ 实拍的 9 个属性锻造器名字。锻造器只在识别词表里，
+  // 没有伪 augmentId，也不写入 dataset / 强度表 / 排名。
+  const names = [
+    ...(dataset?.hextechs ?? []).map((h) => ({ augmentId: h.id, name: h.name })),
+    ...STAT_ANVIL_LEXICON_NAMES,
+  ];
   if (names.length === 0) throw new Error('数据未就绪（dataset.hextechs 为空）');
   if (neuralOcr === null) {
     const nativeDir = nativeRuntimeDir();

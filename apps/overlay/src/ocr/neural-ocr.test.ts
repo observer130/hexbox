@@ -438,6 +438,25 @@ test('validateNeuralMatches：null 槽位与合法 match 规范化（剥掉多�
   assert.deepEqual(validateNeuralMatches([edge], 1), [edge]);
 });
 
+test('validateNeuralMatches：属性锻造器 = kind:stat-anvil + augmentId:null + 实拍白名单名；其余伪造形状拒绝', () => {
+  const anvil = { augmentId: null, name: '迅捷碎片', score: -0.3, margin: 5, kind: 'stat-anvil', extra: true };
+  assert.deepEqual(validateNeuralMatches([anvil], 1), [
+    { augmentId: null, name: '迅捷碎片', score: -0.3, margin: 5, kind: 'stat-anvil' },
+  ]);
+  const bad: unknown[] = [
+    { ...anvil, augmentId: 990001 }, // 绝不能靠伪 augmentId 混进正常海克斯通道
+    { ...anvil, name: '属性锻造器' }, // 卡面小标签不是卡名
+    { ...anvil, name: '迅捷' },
+    { ...anvil, name: '迅捷碎片 ' },
+    { ...anvil, kind: 'other' },
+    { ...anvil, kind: undefined }, // 没有 kind 的 null id 仍是旧的「认不出」
+    { ...anvil, augmentId: undefined },
+  ];
+  for (const item of bad) {
+    assert.equal(validateNeuralMatches([item], 1), null);
+  }
+});
+
 test('validateNeuralMatches：数量不符/坏 id/空名或超长名/非有限分数全部拒绝', () => {
   const good = { augmentId: 11, name: 'ab', score: -0.02, margin: 1.5 };
   assert.equal(validateNeuralMatches(null, 1), null);

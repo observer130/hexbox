@@ -39,6 +39,7 @@
 
 import { extractGray } from './match.ts';
 import type { Bitmap, Rect } from './types.ts';
+import type { AugmentNameKind } from './augment-ocr.ts';
 
 /* ------------------------------------------------------------------ */
 /* 参数（真机标定值见 docs/AUGMENT-PANEL.md §十五）                      */
@@ -409,6 +410,8 @@ export interface RerollCardState {
   readonly rect: Rect;
   /** `null` = 认不出/没数据 → 调用方**不画这一张**的标签。 */
   readonly augmentId: number | null;
+  /** `stat-anvil` = 实拍白名单里的属性锻造器（没有 augmentId，也不查档位/选取率）。 */
+  readonly kind?: AugmentNameKind;
   readonly name?: string | null;
   readonly score?: number | null;
   readonly margin?: number | null;
@@ -436,7 +439,10 @@ export function mergeRefreshedCards(
     if (!Number.isInteger(index) || index < 0 || index >= out.length) continue;
     const old = out[index]!;
     const fresh = next[k] ?? null;
-    out[index] = fresh ?? { ...old, augmentId: null, name: null, score: null, margin: null };
+    // 重认不出时连 kind 一起清掉：否则旧卡是属性锻造器时会把"属性锻造器"的
+    // 中性标签残留到一张没认出来的新卡上（比不显示更糟）。
+    out[index] =
+      fresh ?? { ...old, augmentId: null, kind: undefined, name: null, score: null, margin: null };
   }
   return out;
 }

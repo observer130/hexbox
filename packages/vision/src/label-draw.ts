@@ -638,8 +638,14 @@ export function labelStrokeColor(color: string | undefined, hasData: boolean): s
   return color ?? (hasData ? LABEL_STROKE_COLOR.hasData : LABEL_STROKE_COLOR.empty);
 }
 
-/** 标签样式：`label` = 深色圆角底（选人）；`tier` = 大号描边字母 + 尖括号（局内）。 */
-export type LabelStyle = 'label' | 'tier';
+/**
+ * 标签样式：
+ * · `label` = 深色圆角底（选人）；
+ * · `tier` = 大号描边字母 + 尖括号（局内海克斯强度）；
+ * · `stat-anvil` = 属性锻造器中性徽标（两行居中：类别「属性锻造器」+「非海克斯」，
+ *   无档位字母/无选取率；宽框自适应字号，见 `labelBoxPlan` 的注释）。
+ */
+export type LabelStyle = 'label' | 'tier' | 'stat-anvil';
 
 export interface LabelBoxOptions {
   /** 强调色（描边 + 文字）；缺省按 `hasData` 取绿/灰。 */
@@ -650,7 +656,7 @@ export interface LabelBoxOptions {
   readonly textScale?: number;
   /** 单位换算：canvas = DIP（1）；离线预览画在截屏帧上时 = 帧像素 / DIP。 */
   readonly pxPerDip?: number;
-  /** 绘制样式（默认 `label`；局内强度评级传 `tier`）。 */
+  /** 绘制样式（默认 `label`；局内强度评级传 `tier`；属性锻造器中性徽标传 `stat-anvil`）。 */
   readonly style?: LabelStyle;
   /**
    * 这条标签要画的**主文本**（`tier` 样式就是那个档位字母）。
@@ -698,16 +704,34 @@ export interface LabelBoxPlan {
   readonly subX: number;
   readonly subY: number;
   readonly subMaxWidth: number;
+  /** 标签样式（回显请求的 `style`，默认 `label`）。 */
+  readonly style: LabelStyle;
   /** 局内强度评级的绘制计划；`label` 样式为 `null`。 */
   readonly tier: TierTagPlan | null;
 }
+
+/** 属性锻造器中性徽标的排版比例（相对**徽标框高度** / 主字号）。 */
+const STAT_ANVIL_LAYOUT = {
+  /** 左右内边距（占框高）。 */
+  padX: 0.1,
+  /** 上、下内边距（占框高）。 */
+  padY: 0.08,
+  /** 主字号上限（占框高）。 */
+  mainMax: 0.46,
+  /** 副字号 / 主字号。 */
+  subRatio: 0.58,
+  /** 两行间距 / 主字号。 */
+  gapRatio: 0.18,
+} as const;
 
 /** 由矩形 + 选项算出绘制计划（无副作用、无 IO）。 */
 export function labelBoxPlan(rect: Rect, options: LabelBoxOptions = {}): LabelBoxPlan {
   const scale = Number.isFinite(options.pxPerDip) && (options.pxPerDip ?? 0) > 0 ? options.pxPerDip! : 1;
   const hasData = options.hasData ?? true;
   const color = options.color;
-  const tier = (options.style ?? 'label') === 'tier';
+  const style = options.style ?? 'label';
+  const tier = style === 'tier';
+  const anvil = style === 'stat-anvil';
   const textScale = labelTextScale(rect.h, options.textScale);
   const byHeight = labelFontSize(rect.h, textScale);
   // `tier` 样式：字号还要受**框宽**约束（尖括号必须留在框内 —— 也就不压卡片描边）。
@@ -716,11 +740,28 @@ export function labelBoxPlan(rect: Rect, options: LabelBoxOptions = {}): LabelBo
   const metrics = tier ? tierLetterMetrics(options.text) : TIER_LETTER_METRICS_FALLBACK;
   // 宽字母(A/M)会被框宽压到 byHeight 以下：**向下取整**，保证内容宽 ≤ 框宽（不压卡片描边）
   const byWidth = Math.floor(rect.w / tierContentFontAspect(metrics.inkAspect));
-  const fontSize = tier ? Math.min(byHeight, Math.max(LABEL_MIN_FONT_SIZE, byWidth)) : byHeight;
-  const subSize = labelFontSize(rect.h, LABEL_SUB_SCALE);
+  /**
+   * 属性锻造器中性徽标：宽度比强度徽标高得多（约 0.62 卡宽），必须**按框宽自适应字号**，
+   * 保证「属性锻造器」5 个字不被截断；纵向由两行（主 + 副）占位，均落在框内。
+   * 其余样式字号公式保持原样（diff 不碰旧行为）。
+   */
+  const anvilChars = Math.max(1, [...(options.text ?? '')].length);
+  const anvilPadX = rect.h * STAT_ANVIL_LAYOUT.padX;
+  const anvilByWidth = Math.floor((rect.w - 2 * anvilPadX) / anvilChars);
+  const anvilByHeight = Math.floor(rect.h * STAT_ANVIL_LAYOUT.mainMax);
+  const fontSize = anvil
+    ? Math.max(LABEL_MIN_FONT_SIZE, Math.min(anvilByWidth, anvilByHeight))
+    : tier
+      ? Math.min(byHeight, Math.max(LABEL_MIN_FONT_SIZE, byWidth))
+      : byHeight;
+  const subSize = anvil
+    ? Math.max(LABEL_MIN_FONT_SIZE, Math.round(fontSize * STAT_ANVIL_LAYOUT.subRatio))
+    : labelFontSize(rect.h, LABEL_SUB_SCALE);
   const accentColor = labelAccentColor(color, hasData);
   const treatment = TIER_TREATMENTS[options.treatment ?? TIER_TREATMENT];
   const tag = tier ? tierTagPlan(rect, fontSize, accentColor, metrics, treatment) : null;
+  const anvilGap = Math.max(scale, Math.round(fontSize * STAT_ANVIL_LAYOUT.gapRatio));
+  const anvilTop = rect.y + (rect.h - (fontSize + anvilGap + subSize)) / 2;
   return {
     x: rect.x,
     y: rect.y,
@@ -738,18 +779,20 @@ export function labelBoxPlan(rect: Rect, options: LabelBoxOptions = {}): LabelBo
     font: tag ? tag.letter.font : labelFont(fontSize),
     // `tier` 样式的锚点由计划给（含**视觉居中**偏移，见 tierTagPlan）
     textX: tag ? tag.letter.textX : rect.x + rect.w / 2,
-    textY: tag ? tag.letter.textY : rect.y + rect.h * 0.5,
+    // `stat-anvil` 两行居中：主文本在上行中心、副文本在下行中心（见 `subY`）
+    textY: tag ? tag.letter.textY : anvil ? anvilTop + fontSize / 2 : rect.y + rect.h * 0.5,
     textBaseline: tag ? 'alphabetic' : 'middle',
     boxVisible: !tier,
-    compact: labelIsCompact(rect.h),
+    compact: anvil ? false : labelIsCompact(rect.h),
     subFont: labelFont(subSize, LABEL_SUB_WEIGHT),
-    subColor: LABEL_SUB_COLOR,
-    subX: rect.x + rect.w - LABEL_SUB_RIGHT_PAD * scale,
-    subY: rect.y + rect.h * 0.42,
-    subMaxWidth: Math.max(
-      LABEL_SUB_MIN_WIDTH * scale,
-      rect.w - LABEL_SUB_RESERVED * scale,
-    ),
+    subColor: anvil ? accentColor : LABEL_SUB_COLOR,
+    // `label` 样式右对齐（扇区在右上角）；`stat-anvil` 的副文本与主文本一样**居中**
+    subX: anvil ? rect.x + rect.w / 2 : rect.x + rect.w - LABEL_SUB_RIGHT_PAD * scale,
+    subY: anvil ? anvilTop + fontSize + anvilGap + subSize / 2 : rect.y + rect.h * 0.42,
+    subMaxWidth: anvil
+      ? Math.max(LABEL_SUB_MIN_WIDTH * scale, rect.w - 2 * anvilPadX)
+      : Math.max(LABEL_SUB_MIN_WIDTH * scale, rect.w - LABEL_SUB_RESERVED * scale),
+    style,
     tier: tag,
   };
 }

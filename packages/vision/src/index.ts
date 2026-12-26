@@ -39,6 +39,9 @@ export * from './champ-select-cards.ts';
 export * from './champ-select-capture-form.ts';
 export * from './augment-label.ts';
 export * from './augment-tier-label.ts';
+// 属性锻造器（非海克斯奖励）：实拍白名单 + 中性徽标的纯函数（不进档位表）
+export * from './stat-anvil.ts';
+export * from './stat-anvil-label.ts';
 // 面板停留在期间的**单卡刷新（reroll）**检测：指纹 / 距离 / 判定 / 合并（纯函数）
 export * from './augment-reroll.ts';
 // 刷新后的**补救记账**：第一次没查出强度先重认一次；重认回传的基线不许倒退

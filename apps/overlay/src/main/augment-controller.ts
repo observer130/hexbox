@@ -61,6 +61,8 @@ import {
   AUGMENT_CLEAR_REASONS,
   AUGMENT_CLOSE_CONFIRM_MS,
   AUGMENT_REROLL_THRESHOLD,
+  STAT_ANVIL_LABEL_SUBTEXT,
+  STAT_ANVIL_LABEL_TEXT,
   advanceRerollBaseline,
   apiCaptureInterval,
   augmentChainStopKeepsLabelsLine,
@@ -94,7 +96,10 @@ import {
   reportDropReasonLabel,
   reportFrameSize,
   rerolledCardIndices,
+  statAnvilLabelTip,
+  statAnvilLabels,
   stableRerollRetryIndices,
+  toScreenStatAnvilLabels,
   toScreenTierLabels,
   withLogOffset,
   type AugmentBadgeAlign,
@@ -113,6 +118,7 @@ import {
   type Rect,
   type ReportDropReason,
   type RerollCardState,
+  type ScreenStatAnvilLabel,
   type ScreenAugmentTierLabel,
   // 悬停提示框文案（纯函数；海克斯那条的口径说明在 vision 里单测锁死）
   augmentTierLabelTip,
@@ -406,9 +412,12 @@ export interface AugmentLabelItemRow {
   readonly withholdReason: AugmentWithholdReason | null;
   /** 标签矩形（截屏归一化）。 */
   readonly rect: Rect | null;
-  /** 屏幕逻辑坐标（DIP）；算不出为 null。 */
-  readonly screen: ScreenAugmentTierLabel | null;
+  /** 屏幕逻辑坐标（DIP）；算不出为 null。强度徽标与属性锻造器中性徽标二选一。 */
+  readonly screen: ScreenAugmentLabel | null;
 }
+
+/** 屏幕逻辑坐标下的可画标签：海克斯强度评级 OR 属性锻造器中性徽标（互斥）。 */
+export type ScreenAugmentLabel = ScreenAugmentTierLabel | ScreenStatAnvilLabel;
 
 /** 本帧用的整排行基准（一块面板里所有事件必须逐位相同）。 */
 export interface AugmentLabelRowBandRow {
@@ -2095,7 +2104,12 @@ export class AugmentController {
       const refreshed = rep.refreshed ?? [];
       const merged = mergeRefreshedCards(this.currentCards, refreshed, cards);
       this.currentCards = merged;
-      const unresolved = refreshed.filter((index) => merged[index]?.augmentId == null);
+      // 属性锻造器（kind='stat-anvil'）本来就没有海克斯 ID：它算「已认出」，不应该
+      // 被后续的 reroll 重试当成"认不准"再跑一遍。
+      const unresolved = refreshed.filter((index) => {
+        const c = merged[index];
+        return c === undefined || (c.augmentId == null && c.kind !== 'stat-anvil');
+      });
       const retriable = unresolved.filter(
         (index) => (this.rerollRetryAttempts.get(index) ?? 0) < REROLL_RETRY_LIMIT,
       );
@@ -2103,15 +2117,21 @@ export class AugmentController {
         ...new Set([...this.pendingRerollRetry.filter((i) => !refreshed.includes(i)), ...retriable]),
       ];
       for (const index of refreshed) {
-        if (merged[index]?.augmentId != null) this.rerollRetryAttempts.delete(index);
+        const c = merged[index];
+        if (c?.augmentId != null || c?.kind === 'stat-anvil') this.rerollRetryAttempts.delete(index);
       }
       // 真机一眼可判的一行：卡几 → 重认成了什么
       const outcome = refreshed.map((index) => {
         const c = merged[index];
-        const tier = lookupAugmentTier(this.tierTable, c?.augmentId ?? null);
-        const pick = lookupAugmentPickRate(this.pickRateTable, c?.augmentId ?? null);
+        const isStatAnvil = c?.kind === 'stat-anvil';
+        const tier = isStatAnvil ? null : lookupAugmentTier(this.tierTable, c?.augmentId ?? null);
+        const pick = isStatAnvil
+          ? null
+          : lookupAugmentPickRate(this.pickRateTable, c?.augmentId ?? null);
         return (
-          `卡${index + 1} → ${tier ?? '不画（认不出/查不到强度）'}` +
+          `卡${index + 1} → ${
+            isStatAnvil ? `${STAT_ANVIL_LABEL_TEXT}（${STAT_ANVIL_LABEL_SUBTEXT}）` : (tier ?? '不画（认不出/查不到强度）')
+          }` +
           (tier !== null && pick !== null && pick > 0 ? `（选取率 ${(pick * 100).toFixed(1)}%）` : '') +
           (c?.name ? `（${c.name}）` : '') +
           (retriable.includes(index) ? '（没认出 → 等稳定帧再认一次）' : '')
@@ -2189,6 +2209,9 @@ export class AugmentController {
       pickRates: this.pickRateTable,
     });
     const labels = row.labels;
+    // 属性锻造器（非海克斯）奖励：**独立于** `augmentTierLabelsLocked()`（不参与 rowLock /
+    // 档位表 / 英雄强度表），只按 `kind === 'stat-anvil'` 生成中性徽标。
+    const anvilLabels = statAnvilLabels(this.currentCards);
     if (!wasLocked && row.rowLock) {
       this.rowLockAtMs = this.now() - this.startedAt;
       this.logLine(
@@ -2221,10 +2244,12 @@ export class AugmentController {
       readonly withholdReason: AugmentWithholdReason | null;
     }[] = [];
     for (const [i, c] of this.currentCards.entries()) {
-      const tier = lookupAugmentTier(this.tierTable, c.augmentId);
-      const pick = lookupAugmentPickRate(this.pickRateTable, c.augmentId);
+      const isStatAnvil = c.kind === 'stat-anvil';
+      const tier = isStatAnvil ? null : lookupAugmentTier(this.tierTable, c.augmentId);
+      const pick = isStatAnvil ? null : lookupAugmentPickRate(this.pickRateTable, c.augmentId);
       const withholdReason = augmentWithholdReason({
         augmentId: c.augmentId,
+        kind: c.kind,
         championKnown,
         tierTableSize,
         tier,
@@ -2233,16 +2258,30 @@ export class AugmentController {
       });
       verdicts.push({ tier, pickRate: pick, withholdReason });
       if (withholdReason === null) {
-        this.logLine(
-          `[augment] 标签：卡${i + 1} → ${tier}` +
-            `（选取率 ${pick === null ? '查不到→那一行不画' : `${(pick * 100).toFixed(1)}%`}）` +
-            (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
-        );
+        if (isStatAnvil) {
+          // 中性标签：无档位、无选取率、无百分比；日志也只陈述类别与「非海克斯」。
+          this.logLine(
+            `[augment] 中性标签：卡${i + 1} → ${STAT_ANVIL_LABEL_TEXT}` +
+              `（${STAT_ANVIL_LABEL_SUBTEXT}；无官方强度/选取率数据，不显示评级）` +
+              (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
+          );
+        } else {
+          this.logLine(
+            `[augment] 标签：卡${i + 1} → ${tier}` +
+              `（选取率 ${pick === null ? '查不到→那一行不画' : `${(pick * 100).toFixed(1)}%`}）` +
+              (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
+          );
+        }
       } else {
         // 档位查到了、只是缺帧尺寸/几何（`coordinates-unavailable`）→ 注明
         // "字母有、只是算不出坐标"，与"没有可画内容"区分开（旧日志两种都只打
         // "不画（…）"，分不出是哪一种）。
-        const note = tier !== null ? `（档位 ${tier} 已查出，缺屏幕坐标）` : '';
+        const note =
+          tier !== null
+            ? `（档位 ${tier} 已查出，缺屏幕坐标）`
+            : isStatAnvil && withholdReason === 'coordinates-unavailable'
+              ? '（中性标签已认出，缺屏幕坐标）'
+              : '';
         this.logLine(
           `[augment] 标签：卡${i + 1} → 不画（${augmentWithholdReasonLabel(withholdReason)}）` +
             `[${withholdReason}]${note}` +
@@ -2252,12 +2291,17 @@ export class AugmentController {
     }
     const perCard = this.currentCards.map((_, i) => {
       const verdict = verdicts[i];
-      return `卡${i + 1}=${verdict?.withholdReason === null ? (verdict.tier ?? '-') : '-'}`;
+      const card = this.currentCards[i];
+      const drawnText =
+        card?.kind === 'stat-anvil' ? STAT_ANVIL_LABEL_TEXT : (verdict?.tier ?? '-');
+      return `卡${i + 1}=${verdict?.withholdReason === null ? drawnText : '-'}`;
     });
 
     // 2) 换屏幕逻辑坐标（与 S2 同一套几何：截屏可能是显示器快照）
     let screenLabels: ScreenAugmentTierLabel[] = [];
-    if (labels.length > 0 && width > 0 && height > 0 && geo) {
+    let screenAnvilLabels: ScreenStatAnvilLabel[] = [];
+    const hasAnyLabels = labels.length > 0 || anvilLabels.length > 0;
+    if (hasAnyLabels && width > 0 && height > 0 && geo) {
       const { geo: captureGeo, kind, estimated } = makeScreenGeometry(
         { width, height },
         geo.windowPhysical,
@@ -2268,18 +2312,25 @@ export class AugmentController {
         },
       );
       screenLabels = toScreenTierLabels(labels, captureGeo);
+      screenAnvilLabels = toScreenStatAnvilLabels(anvilLabels, captureGeo);
+      const screenParts = [
+        ...screenLabels.map(
+          (s) =>
+            `${s.text}@(${s.x.toFixed(0)},${s.y.toFixed(0)}) ${s.w.toFixed(0)}x${s.h.toFixed(0)}` +
+            (s.subText !== '' ? `「${s.subText}」` : ''),
+        ),
+        ...screenAnvilLabels.map(
+          (s) =>
+            `${s.text}@(${s.x.toFixed(0)},${s.y.toFixed(0)}) ${s.w.toFixed(0)}x${s.h.toFixed(0)}` +
+            `「${s.subText}」`,
+        ),
+      ];
       this.logLine(
-        `[augment] 🏷 ${labels.length} 个标签 → 屏幕（${kind}${estimated ? '，几何为推断值' : ''}）：` +
-          screenLabels
-            .map(
-              (s) =>
-                `${s.text}@(${s.x.toFixed(0)},${s.y.toFixed(0)}) ${s.w.toFixed(0)}x${s.h.toFixed(0)}` +
-                (s.subText !== '' ? `「${s.subText}」` : ''),
-            )
-            .join(' '),
+        `[augment] 🏷 ${screenParts.length} 个标签 → 屏幕（${kind}${estimated ? '，几何为推断值' : ''}）：` +
+          screenParts.join(' '),
       );
-    } else if (labels.length > 0) {
-      const coordReason = verdicts.find((v) => v.tier !== null)?.withholdReason ?? null;
+    } else if (hasAnyLabels) {
+      const coordReason = verdicts.find((v) => v.withholdReason !== null)?.withholdReason ?? null;
       this.warnLine(
         '⚠ 识别报告没带帧尺寸（width/height）或几何未就绪 → 算不出屏幕坐标，本次不画' +
           (coordReason === null
@@ -2290,38 +2341,58 @@ export class AugmentController {
 
     // 3) 画（**整批替换**：没有标签时推 active=false → 清空，绝不残留上一次的字）
     if (geo) {
+      const labelMsgs = [
+        ...screenLabels.map((s) => ({
+          x: s.x,
+          y: s.y,
+          w: s.w,
+          h: s.h,
+          text: s.text,
+          // 辅助文本 = 字母下面那一行「选取率 12.1%」（查不到/为 0 时是空串 → 不画）
+          sub: s.subText,
+          hasData: true,
+          color: s.color,
+          textScale: s.fontScale,
+          // 绘制样式：大号描边字母 + 尖括号 + 选取率行（没有色块底）
+          style: s.style,
+          // 悬停提示框：文案在纯函数里（`vision/label-tip.ts`，含"不是本局选项"
+          // 的口径说明）；取值率与标签同源同格式
+          ...augmentTierLabelTip({
+            tier: s.tier,
+            pickRate: s.pickRate,
+            championName: this.championIdentity.championName,
+            dataDate: this.builds?.meta.dataDate ?? null,
+          }),
+        })),
+        // 属性锻造器：中性徽标（无档位/无选取率）；提示文案也独立（无「选取率 x%」行）。
+        ...screenAnvilLabels.map((s) => ({
+          x: s.x,
+          y: s.y,
+          w: s.w,
+          h: s.h,
+          text: s.text,
+          sub: s.subText,
+          hasData: false,
+          color: s.color,
+          style: s.style,
+          ...statAnvilLabelTip(),
+        })),
+      ];
       this.deps.labels?.push(
         {
-          active: screenLabels.length > 0,
-          labels: screenLabels.map((s) => ({
-            x: s.x,
-            y: s.y,
-            w: s.w,
-            h: s.h,
-            text: s.text,
-            // 辅助文本 = 字母下面那一行「选取率 12.1%」（查不到/为 0 时是空串 → 不画）
-            sub: s.subText,
-            hasData: true,
-            color: s.color,
-            textScale: s.fontScale,
-            // 绘制样式：大号描边字母 + 尖括号 + 选取率行（没有色块底）
-            style: s.style,
-            // 悬停提示框：文案在纯函数里（`vision/label-tip.ts`，含"不是本局选项"
-            // 的口径说明）；取值率与标签同源同格式
-            ...augmentTierLabelTip({
-              tier: s.tier,
-              pickRate: s.pickRate,
-              championName: this.championIdentity.championName,
-              dataDate: this.builds?.meta.dataDate ?? null,
-            }),
-          })),
-          diag: `海克斯强度 ${screenLabels.length} 个：${perCard.join(' ')}`,
+          active: labelMsgs.length > 0,
+          labels: labelMsgs,
+          diag:
+            (screenAnvilLabels.length === 0
+              ? `海克斯强度 ${screenLabels.length} 个：`
+              : `海克斯强度 ${screenLabels.length} 个，${STAT_ANVIL_LABEL_TEXT} ${screenAnvilLabels.length} 个：`) +
+            perCard.join(' '),
         },
         geo.display,
       );
       // **隐式清空**（这里没有调 `clear()`，但画布确实被清空了：`active:false`）——
       // 它也必须有一行原因，否则"重随后那张卡认不出 → 标签消失"在日志里是**静默**的。
-      if (screenLabels.length === 0) {
+      if (labelMsgs.length === 0) {
         this.logLine(
           `[augment] ${augmentClearLogLine(
             augmentClearReasonForEmptyLabels(meta.origin),
@@ -2360,13 +2431,22 @@ export class AugmentController {
           name: c.name ?? null,
           tier: verdict?.tier ?? null,
           pickRate: verdict?.pickRate ?? null,
-          // `drawn` = **屏幕上真的画了**：只有进了 `screenLabels` 且本次确实推送了
+          // `drawn` = **屏幕上真的画了**：只有进了 `screenLabels` / `screenAnvilLabels` 且本次确实推送了
           // 标签层（geo 存在）才算。与 `withholdReason === null` 一一对应。
-          drawn: geo !== null && screenLabels.some((s) => s.augmentId === c.augmentId),
+          drawn:
+            geo !== null &&
+            (screenLabels.some((s) => s.augmentId === c.augmentId) ||
+              screenAnvilLabels.some((s) => s.cardIndex === i)),
           // `null` = 本次真的推送了这张卡；否则是没画的机器可读原因（优先级见模块头）。
           withholdReason: verdict?.withholdReason ?? null,
-          rect: labels.find((l) => l.augmentId === c.augmentId)?.rect ?? null,
-          screen: screenLabels.find((s) => s.augmentId === c.augmentId) ?? null,
+          rect:
+            labels.find((l) => l.augmentId === c.augmentId)?.rect ??
+            anvilLabels.find((l) => l.cardIndex === i)?.rect ??
+            null,
+          screen:
+            screenLabels.find((s) => s.augmentId === c.augmentId) ??
+            screenAnvilLabels.find((s) => s.cardIndex === i) ??
+            null,
         };
       }),
     });
