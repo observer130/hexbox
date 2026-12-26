@@ -12,8 +12,8 @@
 
 ### 其他变更
 - 安装包（SHA256）：
-  - `hexbox-setup-0.4.3-x64.exe`（PENDING）`PENDING`
-  - `hexbox-portable-0.4.3-x64.exe`（PENDING）`PENDING`
+  - `hexbox-setup-0.4.3-x64.exe`（115026522 B）`484728356362f27b2ae4a70d0281c988bb1d6c746be4698f8dae6864e28309bd`
+  - `hexbox-portable-0.4.3-x64.exe`（114791565 B）`6dfc905856ad9e776b3c09b396fc8413353ebd3d64b4ca878b1916b25e4260b0`
 - 已知问题：
   - 安装包没有代码签名，首次运行出现 SmartScreen「未知发布者」提示属预期；请用上面的 SHA256 自行校验。
   - 首次运行需要联网下载数据；断网失败可稍后从托盘「更新数据」重试。
