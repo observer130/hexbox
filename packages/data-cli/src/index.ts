@@ -15,3 +15,4 @@
 
 export * from './sync.ts';
 export * from './check-update.ts';
+export * from './name-fingerprints.ts';

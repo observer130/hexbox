@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import type { SyncProgress, SyncReport } from '@hexbox/data-cli';
-import type { DataUpdatePromptText } from '@hexbox/vision';
+import type { DataUpdatePromptText, NameEntry } from '@hexbox/vision';
 
 import {
   createDataUpdateFlow,
@@ -495,6 +495,85 @@ test('手动更新：运行中 cancel() → AbortSignal 被触发，结果如实
     assert.equal(shown.text.message, '已取消更新');
     assert.match(shown.text.detail, /取消前已写入：图鉴/);
     assert.equal(captured!.aborted, true);
+  } finally {
+    restore();
+  }
+});
+
+test('手动更新：随包名字指纹加载成功 → 传给 runSync；空结果不传该字段', async () => {
+  const restore = cleanEnv();
+  try {
+    const names = [
+      { championId: 1, name: '英雄1', width: 4, height: 2, bits: 'qg==' },
+    ];
+    const seen: (readonly NameEntry[] | undefined)[] = [];
+    let results = 0;
+    const h = await harness({
+      loadBundledNameFingerprints: async () => names,
+      showResult: async () => {
+        results++;
+      },
+    });
+    const flow = createDataUpdateFlow({
+      ...h.deps,
+      runSync: async (options) => {
+        seen.push(options.bundledNameFingerprints);
+        return makeReport({ wrote: ['dataset', 'rankings', 'builds', 'templates'] });
+      },
+    });
+    flow.update();
+    await waitFor(() => results === 1, '带随包资源的同步结果');
+    assert.deepEqual(seen, [names], '随包资源必须传入同步（首轮重建/升级补写都要用）');
+
+    // 同一流程里用 loader 返回 null（无资源）再跑一次：不应把空数组传给同步。
+    const h2 = await harness({
+      loadBundledNameFingerprints: async () => null,
+      showResult: async () => {},
+    });
+    let secondSeen: unknown = 'not-called';
+    const flow2 = createDataUpdateFlow({
+      ...h2.deps,
+      runSync: async (options) => {
+        secondSeen = options.bundledNameFingerprints;
+        return makeReport();
+      },
+    });
+    flow2.update();
+    await waitFor(() => secondSeen !== 'not-called', '无资源同步仍会执行');
+    assert.equal(secondSeen, undefined, 'null 不传 bundledNameFingerprints 字段');
+  } finally {
+    restore();
+  }
+});
+
+test('手动更新：随包名字指纹读取抛错 → 同步仍继续，不传该字段，也不失败', async () => {
+  const restore = cleanEnv();
+  try {
+    let ran = 0;
+    let seen: unknown = 'not-called';
+    let result: { ok: boolean; text: DataUpdateDialogText } | null = null;
+    const h = await harness({
+      loadBundledNameFingerprints: async () => {
+        throw new Error('EACCES: 资源不可读');
+      },
+      showResult: async (ok, text) => {
+        result = { ok, text };
+      },
+    });
+    const flow = createDataUpdateFlow({
+      ...h.deps,
+      runSync: async (options) => {
+        ran++;
+        seen = options.bundledNameFingerprints;
+        return makeReport({ wrote: ['dataset', 'rankings', 'builds', 'templates'] });
+      },
+    });
+    flow.update();
+    await waitFor(() => result !== null, '同步仍会执行并出结果');
+    assert.equal(ran, 1, '资源读取异常不许阻断同步');
+    assert.equal(seen, undefined, '读取失败则本次不用随包资源（旧模板包 names 兜底）');
+    const shown = result! as { ok: boolean; text: DataUpdateDialogText };
+    assert.equal(shown.ok, true);
   } finally {
     restore();
   }
