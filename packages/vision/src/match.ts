@@ -21,6 +21,20 @@ export interface PortraitTemplate {
   readonly size: number;
   /** 灰度值，长度 = size * size，取值 0..255。 */
   readonly gray: Uint8Array;
+  /**
+   * 可选：英雄名。同一英雄在模板包里可能出现多次（基础 ID 与 60000 段变体 ID
+   * 同时存在、或多套皮肤头像）—— 这些模板属于**同一个英雄**，不能当作彼此
+   * 的竞争候选。提供名字后，区分度只与**其他英雄**比较。
+   * 缺省时按 championId 分组（保持旧行为）。
+   */
+  readonly name?: string;
+  /**
+   * 可选：英雄别名（模板包里的 `alias`，如 `Annie` / `Jade_Annie`）。
+   * 比本地化 `name` 更稳定：改名后的旧皮肤模板（如 60003 哨兵之殇 /
+   * Jade_Galio 与 3 正义巨像 / Galio）也属于同一英雄。提供 alias 时优先按
+   * 它分组（去掉 `Jade_` 前缀）；缺省回退 `name` / championId。
+   */
+  readonly alias?: string;
 }
 
 /** 匹配结果。 */
@@ -199,16 +213,50 @@ export function similarity(a: Float32Array, b: Float32Array): number {
 export interface PreparedTemplate {
   readonly championId: number;
   readonly norm: Float32Array;
+  /**
+   * 同英雄分组键（`prepareTemplates` 写入；缺省回退 `id:<championId>`）。
+   * 见 `PortraitTemplate.name` 的说明。
+   */
+  readonly group?: string;
+}
+
+/**
+ * 模板属于哪个英雄（分组键）。
+ *
+ * 真实模板包（2026-12-25，261 个模板）里有 8 个英雄同时带基础 ID 与 60000 段
+ * 变体 ID 的**同分**模板（如 60 / 60060 蜘蛛女皇、89 / 60089 曙光女神）。
+ * 若把它们当成两个不同英雄，NCC 分差恒为 0 < minMargin，「区分度不足」会把
+ * 这些英雄的顶栏标签永远拒掉。分组后它们不再互为「第二名」。
+ *
+ * 分组优先用 alias（去掉 `Jade_` 前缀）：同一英雄的基础模板与变体模板
+ * 即使显示名被改过（60003 哨兵之殇 vs 3 正义巨像）也是同一组。
+ * 没有 alias 时回退到本地化 name，再回退 championId（保持旧行为）。
+ */
+function groupKeyOf(championId: number, name?: string, alias?: string): string {
+  const aliasKey = alias?.trim().toLowerCase().replace(/^jade_/, '');
+  if (aliasKey) return `alias:${aliasKey}`;
+  const nameKey = name?.trim().toLowerCase();
+  return nameKey ? `name:${nameKey}` : `id:${championId}`;
+}
+
+/** 取模板的分组键（未写入 group 的历史/测试模板回退 championId）。 */
+export function templateGroupOf(template: Pick<PreparedTemplate, 'championId' | 'group'>): string {
+  return template.group ?? `id:${template.championId}`;
 }
 
 /** 批量预处理模板。 */
 export function prepareTemplates(
   templates: readonly PortraitTemplate[],
 ): PreparedTemplate[] {
-  return templates.map((t) => ({
-    championId: t.championId,
-    norm: normalizeGray(t.gray),
-  }));
+  return templates.map((t) => {
+    const name = t.name?.trim();
+    const alias = t.alias?.trim();
+    return {
+      championId: t.championId,
+      norm: normalizeGray(t.gray),
+      ...(name || alias ? { group: groupKeyOf(t.championId, name, alias) } : {}),
+    };
+  });
 }
 
 /**
@@ -247,14 +295,56 @@ export function matchChampion(
   return best;
 }
 
+/** 带分组归属的候选得分。 */
+export interface ScoredTemplateCandidate extends MatchCandidate {
+  /** 同英雄分组键（见 `templateGroupOf`）。 */
+  readonly group: string;
+}
+
+/**
+ * 给一个查询向量对模板库打分，按得分降序（稳定排序）。
+ * 长度不一致的模板跳过（旧行为）。
+ */
+export function scoreTemplates(
+  query: Float32Array,
+  templates: readonly PreparedTemplate[],
+): ScoredTemplateCandidate[] {
+  const scored: ScoredTemplateCandidate[] = [];
+  for (const t of templates) {
+    if (t.norm.length !== query.length) continue;
+    scored.push({
+      championId: t.championId,
+      score: similarity(query, t.norm),
+      group: templateGroupOf(t),
+    });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored;
+}
+
+/**
+ * 区分度校验的「第二名」：**来自其他英雄分组**的最高分。
+ *
+ * 同一英雄的模板（基础 / 变体 ID、多皮肤）同分不是竞争；把它们算进 margin
+ * 会把真实可认的英雄永久判成「区分度不足」（宁漏勿错被误伤）。
+ */
+export function runnerUpFromOtherGroup(
+  scored: readonly ScoredTemplateCandidate[],
+): ScoredTemplateCandidate | undefined {
+  const first = scored[0];
+  if (!first) return undefined;
+  return scored.find((c) => c.group !== first.group);
+}
+
 /**
  * 带**区分度**校验的匹配。
  *
  * 仅看最高分不够：若前两名得分接近，说明图像区分度低
  * （可能是加载中/被特效遮挡），此时也应拒绝。
+ * 「前两名」只指**不同英雄**：同一英雄的重复模板不参与 margin 比较。
  *
  * @param minScore 最低相似度（默认 0.85,真机实测依据见 matchChampion）
- * @param minMargin 第一名与第二名的最小分差（默认 0.10）
+ * @param minMargin 第一名与其他英雄最高分的最小分差（默认 0.10）
  */
 export function matchChampionCareful(
   gray: Uint8Array,
@@ -266,18 +356,13 @@ export function matchChampionCareful(
   if (templates.length === 0) return null;
 
   const q = normalizeGray(gray);
-  const scored: MatchCandidate[] = [];
-  for (const t of templates) {
-    if (t.norm.length !== q.length) continue;
-    scored.push({ championId: t.championId, score: similarity(q, t.norm) });
-  }
+  const scored = scoreTemplates(q, templates);
   if (scored.length === 0) return null;
 
-  scored.sort((a, b) => b.score - a.score);
   const first = scored[0]!;
-  const second = scored[1];
+  const second = runnerUpFromOtherGroup(scored);
 
   if (first.score < minScore) return null;
   if (second && first.score - second.score < minMargin) return null; // 区分度不足
-  return first;
+  return { championId: first.championId, score: first.score };
 }
