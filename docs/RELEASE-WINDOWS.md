@@ -78,9 +78,10 @@ capture\worker.js,*.html,styles.css}  \package.json
 
 ## 三、运行时数据（2026-11 起：放用户文档目录，不随包）
 
-运行时读 5 个文件；**它们不再打进安装包**（唯一例外：`augment-names.json`
-0.24 MB —— 构建期从系统字体生成、运行时无法重建，作为种子随包），
-而是放在用户能看见、能备份的位置：
+运行时读 5 个文件；**这些统计/图鉴数据不再打进安装包**，而是放在用户能看见、能备份的位置。
+安装包只额外带两份构建期 OCR 模型产物（不是强度统计，运行时无法重建）：
+`augment-names.json`（0.24 MB，海克斯名指纹）与 `name-fingerprints.json`（~96 KB，
+英雄名 OCR 指纹），放在安装目录 `resources\data\`（只读，不写用户数据目录）：
 
 ```text
 文档\hexbox\data\
@@ -91,9 +92,12 @@ capture\worker.js,*.html,styles.css}  \package.json
   rankings.json      0.22 MB   选人胜率榜
 ```
 
-（合计 6.26 MB；`name-fingerprints.json` 是构建期中间产物，已被 `pnpm templates`
-编进 `templates.json`，不进目录。同目录还有 `data-check.json`：启动检查的节流状态，
-删掉只会让下次启动重新检查一次。）
+（合计 6.26 MB。`name-fingerprints.json` 不会复制进 `文档\hexbox\data`：它是 OCR 模型资源，
+随安装包放在 `resources\data\`。`templates.json` 自带 names 时优先用模板包；缺 names
+（旧包 / 旧用户升级 / 全新数据目录）时，启动加载直接只读回退到随包副本，应用内同步
+也会把它补写进模板包——旧包已有的 names 优先，不覆盖。随包副本和模板包都没有 names 时
+启动日志会明确告警一次，不再静默显示 `名字指纹 0 个`。同目录还有 `data-check.json`：
+启动检查的节流状态，删掉只会让下次启动重新检查一次。）
 
 ### 位置与优先级（`vision/data-location.ts`，纯函数 + 单测）
 
@@ -114,8 +118,10 @@ Windows 的"文档"可能被 OneDrive / 组策略重定向，只有 known folder
 
 ### 首次运行与更新
 
-* 安装包只带 0.24 MB 的名字指纹库（不再带 6.26 MB 数据；压缩后约省 1–2 MB）：
-  **首次启动自动后台下载**（不弹确认框），失败/取消都不写空文件；
+* 安装包只带约 0.34 MB 的 OCR 模型产物（`augment-names.json` 0.24 MB +
+  `name-fingerprints.json` ~96 KB；不再带 6.26 MB 数据，压缩后约省 1–2 MB）：
+  **首次启动自动后台下载**（不弹确认框），失败/取消都不写空文件。全新数据目录首轮同步
+  会用随包副本给模板包写入 names；即使同步失败，启动加载仍只读回退到随包副本；
 * 日常更新：启动时每天最多检查一次官方统计日期，有新数据**自动后台下载**；
   也可从托盘「更新数据」手动触发；运行中再点同一项是取消；
 * 自动更新只走托盘气泡 + 日志（不弹模态框），失败时现有数据保留。
@@ -414,8 +420,8 @@ ode_moduleselectrondist"
 * 产物存在：`release\hexbox-setup-0.1.0-x64.exe` 77.46 MB、
   `release\hexbox-portable-0.1.0-x64.exe` 77.24 MB（含当时的内置数据）；
 * asar 内容只有 `dist/**` + `package.json`（0.76 MB，无 node_modules/debug/data）；
-* `resources\data\` 里 5 个 json 齐备（6.26 MB）—— **该目录已从打包配置移除**，
-  新安装包首次启动会询问下载到 `文档\hexbox\data`；
+* `resources\data\` 里 5 个 json 齐备（6.26 MB）—— **该目录的数据集已从打包配置移除**
+  （现在只重新带两份 OCR 模型产物，见 §三），新安装包首次启动会下载到 `文档\hexbox\data`；
 * 程序能起、能读数据（图鉴 248/245/870、榜单 173/211、详情 173、模板 245+245）；
 * `--label-overlay-test` / `--log-file` / `--data-dir` 等命令行开关生效；
 * **覆盖窗自测 ✅**（窗口可见 + 置顶 + 画布出像素，退出码 0），
@@ -765,5 +771,4 @@ Get-FileHash release\hexbox-portable-<version>-x64.exe -Algorithm SHA256
 
 `offline / up-to-date / update` 三档弹的是**真实的对话框**（可截图核对逐字文案），
 `download` 档不弹确认窗、**绝不启动安装程序**（下的是桩资产，跑完自己退出）。
-
 

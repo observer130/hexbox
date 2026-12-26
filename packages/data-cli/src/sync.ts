@@ -26,6 +26,7 @@ import {
   decodePng,
   encodePack,
   extractGray,
+  type NameEntry,
   type TemplateEntry,
   type TemplatePack,
 } from '@hexbox/vision';
@@ -505,6 +506,12 @@ export interface SyncOptions {
   readonly encodeTemplates?: (pack: TemplatePack) => string;
   /** 强制重建头像模板（默认只在英雄集合变化 / 缺包时重建）。 */
   readonly forceTemplates?: boolean;
+  /**
+   * 随包/仓库的 OCR 名字指纹资源（`name-fingerprints.json`，不是统计 data）。
+   * 模板重建时依次尝试：新包自带 → 旧模板包 → 这里；旧包没有名字指纹且英雄集合
+   * 未变时也会把它写回模板包（不重拉头像）。缺失时保持原有行为（不阻断同步）。
+   */
+  readonly bundledNameFingerprints?: readonly NameEntry[];
 }
 
 /** 构建模板所需的最小英雄字段（`Dataset.champions` 的超集）。 */
@@ -650,19 +657,51 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** 把旧模板包里的名字指纹带进新包（应用内更新跑不了 `render-name-fingerprints.ps1`）。 */
-function carryNames(pack: TemplatePack, previousEncoded: string | null): TemplatePack {
+/**
+ * 把旧模板包或随包资源里的名字指纹带进新包（应用内更新跑不了
+ * `render-name-fingerprints.ps1`）。优先级：新包自带 → 旧包 → 随包资源。
+ * 旧 names 永远优先于随包资源，兼容用户本地已有（可能更新的）结果。
+ */
+export function carryNames(
+  pack: TemplatePack,
+  previousEncoded: string | null,
+  bundledNames: readonly NameEntry[] = [],
+): TemplatePack {
   if (pack.names && pack.names.length > 0) return pack;
-  if (!previousEncoded) return pack;
-  try {
-    const previous = decodePack(previousEncoded);
-    if (previous.names && previous.names.length > 0) {
-      return { ...pack, names: previous.names };
+  if (previousEncoded) {
+    try {
+      const previous = decodePack(previousEncoded);
+      if (previous.names && previous.names.length > 0) {
+        return { ...pack, names: previous.names };
+      }
+    } catch {
+      // 旧包损坏 → 继续尝试随包资源（识别降级，但不阻断）
     }
-  } catch {
-    // 旧包损坏 → 只能不带名字指纹（识别降级，但不阻断）
   }
+  if (bundledNames.length > 0) return { ...pack, names: bundledNames };
   return pack;
+}
+
+/**
+ * 旧模板包存在、英雄集合未变（不重建头像）但包内没有名字指纹时，
+ * 把随包资源补写进去。已有 names 的旧包不动，避免覆盖用户本地可能更新的结果。
+ * 返回 null 表示无需/无法修复（资源为空、旧包损坏、旧包已有 names）。
+ */
+export function repairTemplateNames(
+  previousEncoded: string,
+  bundledNames: readonly NameEntry[],
+  encode: (pack: TemplatePack) => string = encodePack,
+): { readonly pack: TemplatePack; readonly encoded: string } | null {
+  if (bundledNames.length === 0) return null;
+  let previous: TemplatePack;
+  try {
+    previous = decodePack(previousEncoded);
+  } catch {
+    return null;
+  }
+  if (previous.names && previous.names.length > 0) return null;
+  const pack: TemplatePack = { ...previous, names: bundledNames };
+  return { pack, encoded: encode(pack) };
 }
 
 /**
@@ -978,7 +1017,39 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
       force: options.forceTemplates === true,
     });
     if (!decision.rebuild) {
-      skipped.push({ stage: 'templates', reason: decision.reason });
+      // 升级路径：模板不重建，但旧包可能根本没有名字指纹（旧版全新安装时应用内同步
+      // 没有旧包可继承）。若随包资源可用，就把它写回模板包（不重拉头像），
+      // 这样之后即使离线/同步失败，模板包本身也带着可用的 names。
+      const bundledNames = options.bundledNameFingerprints ?? [];
+      const repaired =
+        previousTemplates !== null && bundledNames.length > 0
+          ? repairTemplateNames(
+              previousTemplates,
+              bundledNames,
+              options.encodeTemplates ?? encodePack,
+            )
+          : null;
+      if (repaired) {
+        try {
+          await store.writeTemplates(root, repaired.encoded);
+          wrote.push('templates');
+          counts.templates = repaired.pack.count;
+          emit({
+            stage: 'templates',
+            label: '头像模板',
+            done: repaired.pack.count,
+            total: repaired.pack.count,
+            ok: true,
+            message: `补齐名字指纹 ${repaired.pack.names?.length ?? 0} 个`,
+          });
+        } catch (err) {
+          const reason = `补齐名字指纹失败：${errorText(err)}`;
+          failures.push({ stage: 'templates', label: '头像模板', message: reason });
+          skipped.push({ stage: 'templates', reason });
+        }
+      } else {
+        skipped.push({ stage: 'templates', reason: decision.reason });
+      }
     } else {
       emit({ stage: 'templates', label: '头像模板', done: 0, total: championIds.length });
       // 只拉真实英雄头像：变体没有独立模板，给它们发请求只会多打 60000+ 的 404。
@@ -1006,7 +1077,7 @@ export async function runDataSync(options: SyncOptions): Promise<SyncReport> {
           skipped.push({ stage: 'templates', reason });
         } else {
           const encoded = (options.encodeTemplates ?? encodePack)(
-            carryNames(pack, previousTemplates),
+            carryNames(pack, previousTemplates, options.bundledNameFingerprints ?? []),
           );
           await store.writeTemplates(root, encoded);
           wrote.push('templates');
@@ -1069,6 +1140,8 @@ export interface DefaultSyncOptions {
   readonly forceTemplates?: boolean;
   /** 覆盖存储（单测用内存版）。 */
   readonly store?: SyncStore;
+  /** 随包/仓库的 OCR 名字指纹资源（见 `SyncOptions.bundledNameFingerprints`）。 */
+  readonly bundledNameFingerprints?: readonly NameEntry[];
 }
 
 /**
@@ -1091,6 +1164,7 @@ export async function runDefaultSync(options: DefaultSyncOptions): Promise<SyncR
       signal: options.signal,
       onProgress: options.onProgress,
       forceTemplates: options.forceTemplates,
+      bundledNameFingerprints: options.bundledNameFingerprints,
     });
   } finally {
     await httpCache?.flush();

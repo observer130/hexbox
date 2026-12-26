@@ -29,12 +29,17 @@ import {
   readBuilds,
   readDataset,
   readRankings,
+  readTemplates,
   writeTemplates,
 } from '@hexbox/data-store';
 import { createRankingProviders, createStaticProviders } from '@hexbox/provider-registry';
-import { encodePack, type TemplatePack } from '@hexbox/vision';
+import { decodePack, encodePack, type TemplatePack } from '@hexbox/vision';
 import type { Dataset } from '@hexbox/core';
 
+import {
+  loadBundledNameFingerprints,
+  nameFingerprintCandidates,
+} from './name-fingerprints.ts';
 import {
   computeJoinCoverage,
   fetchTemplates,
@@ -94,9 +99,13 @@ async function cmdSync(storeRoot: string): Promise<number> {
   );
   const t0 = Date.now();
 
+  // OCR 名字指纹不是统计 data：优先随包/仓库只读资源，模板包里已有的 names 仍优先继承
+  // （见 sync.ts 的 carryNames / repairTemplateNames）。
+  const bundled = await loadBundledNameFingerprints(nameFingerprintCandidates(storeRoot));
   const report = await runDefaultSync({
     storeRoot,
     onProgress: printProgress,
+    ...(bundled.found ? { bundledNameFingerprints: bundled.names } : {}),
   });
 
   // 详情/模板阶段的进度行是 `\r` 覆盖的，收尾补一个换行
@@ -114,6 +123,22 @@ async function cmdSync(storeRoot: string): Promise<number> {
 
   for (const s of report.skipped) {
     if (s.stage === 'templates') console.log(`  · 头像模板 … △ 跳过（${s.reason}）`);
+  }
+
+  if (!bundled.found) {
+    try {
+      const encoded = await readTemplates(storeRoot);
+      const pack = encoded ? decodePack(encoded) : null;
+      if (pack && (pack.names ?? []).length === 0) {
+        console.log(
+          '⚠ 模板包没有名字指纹，且未找到 name-fingerprints.json' +
+            `（试过：${bundled.tried.map((t) => t.path).join('、')}）` +
+            ' —— 第一阶段选人会因名字库为空被拒绝；请确认仓库 data/ 或安装目录 resources\\data 里有该资源',
+        );
+      }
+    } catch {
+      /* 模板包新到无法读取/解码时不额外告警：同步报告里已有写入结果 */
+    }
   }
 
   console.log(
@@ -161,28 +186,14 @@ async function cmdTemplates(storeRoot: string): Promise<number> {
   }
 
   // 名字指纹（OCR 阶段 1）：读 scripts/render-name-fingerprints.ps1 的产物。
-  // 缺失不阻断（识别降级为仅头像模板,已有真机数据表明其不可靠,但保留结构）。
-  const { readFileSync } = await import('node:fs');
-  const fpPath = resolve(storeRoot, '..', 'data', 'name-fingerprints.json');
-  const fpAlt = resolve(process.cwd(), 'data', 'name-fingerprints.json');
-  for (const p of [fpAlt, fpPath]) {
-    try {
-      const raw = JSON.parse(readFileSync(p, 'utf8')) as Array<{
-        championId: number;
-        name: string;
-        width: number;
-        height: number;
-        bits: string;
-      }>;
-      (pack as TemplatePack & { names?: TemplatePack['names'] }).names = raw;
-      console.log(`\n  · 名字指纹 ${raw.length} 个 ← ${p}`);
-      break;
-    } catch {
-      /* 尝试下一个路径 */
-    }
-  }
-  if (!pack.names) {
+  // 它是随安装包/仓库携带的 OCR 模型资源，不再是"缺失就静默为空"的构建期中间物。
+  const fp = await loadBundledNameFingerprints(nameFingerprintCandidates(storeRoot));
+  if (fp.found) {
+    pack = { ...pack, names: fp.names };
+    console.log(`\n  · 名字指纹 ${fp.names.length} 个 ← ${fp.path}`);
+  } else {
     console.log('\n  · 名字指纹缺失（运行 scripts/render-name-fingerprints.ps1 生成）');
+    for (const tried of fp.tried) console.log(`      ${tried.path}：${tried.error}`);
   }
 
   const encoded = encodePack(pack);
@@ -190,7 +201,7 @@ async function cmdTemplates(storeRoot: string): Promise<number> {
   const { size } = await stat(path);
   console.log(
     `✓ ${Date.now() - t0}ms  [${pack.count}/${ds.champions.length} 个模板，` +
-      `${pack.size}×${pack.size} 灰度${pack.names ? ` + ${pack.names.length} 名字指纹` : ''}]` +
+      `${pack.size}×${pack.size} 灰度${pack.names && pack.names.length > 0 ? ` + ${pack.names.length} 名字指纹` : ''}]` +
       ` → ${path} (${formatBytes(size)})`,
   );
   return 0;

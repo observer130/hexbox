@@ -99,6 +99,17 @@ pnpm build
 
 `pnpm build` 是编译源码，不等于打包安装包；四项全绿再继续。
 
+打包前确认两份 OCR 模型资源存在。`data/` 已 gitignore，不随仓库提交；缺了它们，
+安装包 `resources\data\` 里就没有随包名字指纹，全新安装首轮选人可能因名字库为空被拒绝：
+
+```powershell
+Get-Item data\augment-names.json, data\name-fingerprints.json
+```
+
+缺失时先在本机运行 `scripts/render-augment-name-fingerprints.ps1` 与
+`scripts/render-name-fingerprints.ps1`，并运行 `pnpm templates` 让仓库
+`data/templates.json` 也带上 names（详见 [RELEASE-WINDOWS.md](RELEASE-WINDOWS.md) §三）。
+
 ### 4. 打 Windows 安装包
 
 必须设镜像（不设会拉 Electron 超时，见 [RELEASE-WINDOWS.md](RELEASE-WINDOWS.md) §八）：
@@ -116,7 +127,8 @@ pnpm --filter @hexbox/overlay package:win
 - `release/hexbox-setup-<version>-x64.exe.blockmap`：可选，更新流程不读；
 - 若改过 `electron-builder.yml` 或 asar 打包范围，先跑一次
   `pnpm --filter @hexbox/overlay package:dir`，检查
-  `release/win-unpacked/resources/app.asar` 内容，再打安装包。
+  `release/win-unpacked/resources/app.asar` 内容与
+  `release/win-unpacked/resources/data/` 下的 `augment-names.json`、`name-fingerprints.json`，再打安装包。
 
 ### 5. 记录安装包哈希
 
