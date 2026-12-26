@@ -33,6 +33,7 @@ import {
 import {
   readAugmentName,
   type AugmentNameFingerprint,
+  type AugmentNameKind,
   type AugmentNameMatch,
 } from './augment-ocr.ts';
 import { resolveOpenRecognizeCards } from './augment-open-recognize.ts';
@@ -55,6 +56,8 @@ export interface RecognizedCard {
   readonly name: string | null;
   readonly score: number | null;
   readonly margin: number | null;
+  /** 仅非海克斯奖励（属性锻造器）显式带 `'stat-anvil'`；常规海克斯/未知缺省。 */
+  readonly kind?: AugmentNameKind;
 }
 
 /** 识别报告的触发原因：面板开边沿的整批识别 / 面板停留期间的**单卡刷新**重识别。 */
@@ -264,6 +267,7 @@ export function recognizeOpen(input: RecognizeOpenInput): RecognizeOpenOutput {
       name: m?.name ?? null,
       score: m ? Number(m.score.toFixed(3)) : null,
       margin: m ? Number(m.margin.toFixed(3)) : null,
+      ...(m?.kind === undefined ? {} : { kind: m.kind }),
     };
   });
 
@@ -396,6 +400,7 @@ export function recognizeReroll(input: RecognizeRerollInput): RecognizeRerollOut
         name: provided.name,
         score: Number(provided.score.toFixed(3)),
         margin: Number(provided.margin.toFixed(3)),
+        ...(provided.kind === undefined ? {} : { kind: provided.kind }),
       });
       continue;
     }
@@ -413,6 +418,7 @@ export function recognizeReroll(input: RecognizeRerollInput): RecognizeRerollOut
       name: m?.name ?? null,
       score: m ? Number(m.score.toFixed(3)) : null,
       margin: m ? Number(m.margin.toFixed(3)) : null,
+      ...(m?.kind === undefined ? {} : { kind: m.kind }),
     });
   }
 

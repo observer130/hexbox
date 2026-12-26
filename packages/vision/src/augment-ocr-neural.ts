@@ -16,7 +16,7 @@
  * 模型输入按 PaddleOCR 的 rec 约定：BGR 三通道、归一化到 [-1, 1]。
  */
 
-import type { AugmentNameMatch } from './augment-ocr.ts';
+import type { AugmentNameKind, AugmentNameMatch } from './augment-ocr.ts';
 import type { Rect } from './types.ts';
 
 /** 模型输入高度（PP-OCRv5 rec 的标准高度）。 */
@@ -72,10 +72,13 @@ export interface PreparedNeuralName {
 
 /** 一个已知名字 → CTC 类别序列。 */
 export interface NameLexiconEntry {
-  readonly augmentId: number;
+  /** 属性锻造器没有海克斯图鉴 ID → `null`（仍参与同一套 CTC 闭集打分）。 */
+  readonly augmentId: number | null;
   readonly name: string;
   /** 非空格字符在模型字典里的类别下标（blank = 0，所以字符从 1 开始）。 */
   readonly classes: readonly number[];
+  /** 非海克斯奖励（属性锻造器）显式类别；常规海克斯缺省。 */
+  readonly kind?: AugmentNameKind;
 }
 
 export interface NameLexicon {
@@ -103,7 +106,11 @@ export function parsePpOcrDict(text: string): Map<string, number> {
  * 空格不是模型字典里的字符，匹配前**去掉空格**，但展示仍用原名。
  */
 export function buildNameLexicon(
-  names: readonly { readonly augmentId: number; readonly name: string }[],
+  names: readonly {
+    readonly augmentId: number | null;
+    readonly name: string;
+    readonly kind?: AugmentNameKind;
+  }[],
   dict: ReadonlyMap<string, number>,
 ): NameLexicon {
   const entries: NameLexiconEntry[] = [];
@@ -128,7 +135,12 @@ export function buildNameLexicon(
       skipped.push(item.name);
       continue;
     }
-    entries.push({ augmentId: item.augmentId, name: item.name, classes });
+    entries.push({
+      augmentId: item.augmentId,
+      name: item.name,
+      classes,
+      ...(item.kind === undefined ? {} : { kind: item.kind }),
+    });
   }
   return { entries, skipped };
 }
@@ -274,5 +286,6 @@ export function resolveNeuralName(
     name: best.entry.name,
     score: best.score,
     margin,
+    ...(best.entry.kind === undefined ? {} : { kind: best.entry.kind }),
   };
 }

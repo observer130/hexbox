@@ -1405,3 +1405,88 @@ test('零取帧纪律：api 模式启动只等“门控已就绪”，不递帧�
     await h.controller.stop('test');
   }
 });
+
+/* ------------------------------------------------------------------ */
+/* 6) 属性锻造器：中性徽标（不是海克斯，不查档位/选取率）                */
+/* ------------------------------------------------------------------ */
+
+test('属性锻造器：中性徽标与海克斯同排不串；纯锻造器面板不建 rowBand、不给档位/选取率', async () => {
+  const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
+  await h.start();
+  const stream = h.capture();
+  const anvil = (i: number, name: string): RecognizedCard => ({
+    ...recCard(i, null, name),
+    kind: 'stat-anvil',
+    score: -1.2,
+    margin: 5,
+  });
+
+  // ── 混合面板：S 档海克斯 + 锻造器 + 认不准 ──
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [recCard(0, 1001, 'S 档测试卡'), anvil(1, '迅捷碎片'), recCard(2, null, null)],
+    }),
+  );
+  const row = lastRow(h);
+  const s = itemByIndex(row, 1);
+  const a = itemByIndex(row, 2);
+  const u = itemByIndex(row, 3);
+  assert.equal(s.drawn, true);
+  assert.deepEqual(
+    { drawn: a.drawn, reason: a.withholdReason, tier: a.tier, pickRate: a.pickRate, id: a.augmentId, name: a.name },
+    { drawn: true, reason: null, tier: null, pickRate: null, id: null, name: '迅捷碎片' },
+  );
+  assert.equal(a.screen?.style, 'stat-anvil');
+  assert.equal(a.screen?.text, '属性锻造器');
+  assert.equal(a.screen?.subText, '非海克斯');
+  assert.equal(u.drawn, false);
+  assert.equal(u.withholdReason, 'card-unrecognized');
+  assert.equal(u.screen, null);
+  assert.equal(row.rowBand?.lockedCards, 1, '整行基准只计 1 张有档位的海克斯');
+
+  const push = h.pushes.at(-1)!;
+  assert.deepEqual(push.labels.map((l) => l.style), ['tier', 'stat-anvil']);
+  assert.equal(push.diag, '海克斯强度 1 个，属性锻造器 1 个：卡1=S 卡2=属性锻造器 卡3=-');
+  const neutral = push.labels[1]!;
+  assert.equal(neutral.text, '属性锻造器');
+  assert.equal(neutral.sub, '非海克斯');
+  assert.equal(neutral.hasData, false);
+  assert.equal(neutral.color, '#8b96ad');
+  assert.equal(neutral.tipTitle, '属性锻造器 · 非海克斯');
+  assert.ok(neutral.tip?.some((l) => l.includes('无官方强度/选取率数据')));
+  assert.ok(!/[%％]/.test(`${neutral.text}${neutral.sub}${neutral.tip?.join('') ?? ''}`));
+  assert.equal(neutral.style, 'stat-anvil');
+  assert.equal('tier' in neutral, false);
+  assert.equal('augmentId' in neutral, false);
+  assertRowMatchesPush(h, row);
+  assert.ok(h.logs.some((l) => l.includes('中性标签：卡2 → 属性锻造器')));
+  assert.ok(!h.logs.some((l) => l.includes('不画（认不准）') && l.includes('卡2')));
+
+  // ── 纯属性锻造器面板：三张都画中性徽标，不建海克斯 rowBand ──
+  const logsBeforeSecondPanel = h.logs.length;
+  closePanel(h);
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [anvil(0, '迅捷碎片'), anvil(1, '穿甲碎片'), anvil(2, '护甲碎片')],
+    }),
+  );
+  const row2 = lastRow(h);
+  assert.deepEqual(row2.items.map((i) => i.drawn), [true, true, true]);
+  assert.ok(
+    row2.items.every(
+      (i) => i.withholdReason === null && i.tier === null && i.pickRate === null && i.augmentId === null,
+    ),
+  );
+  assert.ok(row2.items.every((i) => i.screen?.style === 'stat-anvil' && i.screen.subText === '非海克斯'));
+  assert.equal(row2.rowBand, null, '属性锻造器不参与海克斯整行对齐/基准锁');
+  const push2 = h.pushes.at(-1)!;
+  assert.equal(push2.labels.length, 3);
+  assert.ok(push2.labels.every((l) => l.text === '属性锻造器' && l.sub === '非海克斯'));
+  assert.equal(push2.diag, '海克斯强度 0 个，属性锻造器 3 个：卡1=属性锻造器 卡2=属性锻造器 卡3=属性锻造器');
+  assert.ok(!h.logs.slice(logsBeforeSecondPanel).some((l) => l.includes('不画（认不准）')));
+  assertRowMatchesPush(h, row2);
+
+  await h.controller.stop('test');
+});

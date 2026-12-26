@@ -17,6 +17,7 @@ import {
   ctcLogProbability,
   type NameLexiconEntry,
 } from './augment-ocr-neural.ts';
+import type { AugmentNameKind } from './augment-ocr.ts';
 
 /* ------------------------------------------------------------------ */
 /* 输入与规范化                                                        */
@@ -936,7 +937,8 @@ export function aggregateOcrBenchmarkReports(reports: readonly OcrBenchmarkRepor
 
 /** 一个名字带在闭集词表里的最高分候选（无论是否达到接受阈值）。 */
 export interface NeuralCandidateScore {
-  readonly augmentId: number;
+  readonly augmentId: number | null;
+  readonly kind?: AugmentNameKind;
   readonly name: string;
   readonly score: number;
   readonly margin: number;
@@ -983,6 +985,7 @@ export function scoreNeuralProbabilities(
     name: best.entry.name,
     score: best.score,
     margin: best.score - second,
+    ...(best.entry.kind === undefined ? {} : { kind: best.entry.kind }),
   };
 }
 

@@ -29,8 +29,14 @@
  *       是可选字段，旧渲染端/部分回传就可能缺。）
  *    6. 以上都不是 → `null`（真的推送了）
  *
+ * 属性锻造器（`kind === 'stat-anvil'`）不适用海克斯的 2~4 步：它本来就没有
+ * 海克斯 ID、不查档位表，只要坐标算得出来就应画**中性徽标**，所以只有
+ * `coordinates-unavailable` 才是它的"不画"原因。
+ *
  * 本模块不读环境变量、不碰时间、不发 IPC。
  */
+
+import type { AugmentNameKind } from './augment-ocr.ts';
 
 /** 逐卡「不画」原因码（唯一来源；快照/日志/测试都用这里的字面量）。 */
 export const AUGMENT_WITHHOLD_REASONS = [
@@ -76,6 +82,8 @@ export function augmentWithholdReasonLabel(reason: AugmentWithholdReason): strin
 export interface AugmentWithholdInput {
   /** 卡面识别出的图鉴 id；`null` = 认不准。 */
   readonly augmentId: number | null;
+  /** 非海克斯奖励（属性锻造器）显式类别；常规海克斯缺省。 */
+  readonly kind?: AugmentNameKind;
   /** 是否已认出本局英雄（控制器：`championId > 0`）。 */
   readonly championKnown: boolean;
   /** 本局英雄强度表的条数（`0` = 没有可用强度表）。 */
@@ -100,6 +108,17 @@ export interface AugmentWithholdInput {
  * @returns `null` = 会真正推送到屏幕；否则是稳定的机器可读原因码。
  */
 export function augmentWithholdReason(input: AugmentWithholdInput): AugmentWithholdReason | null {
+  if (input.kind === 'stat-anvil') {
+    if (
+      !input.geometryReady ||
+      input.frameSize === null ||
+      !(input.frameSize.width > 0) ||
+      !(input.frameSize.height > 0)
+    ) {
+      return 'coordinates-unavailable';
+    }
+    return null;
+  }
   if (input.augmentId === null) return 'card-unrecognized';
   if (!input.championKnown) return 'champion-unknown';
   if (input.tierTableSize <= 0) return 'tier-table-empty';

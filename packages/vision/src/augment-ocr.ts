@@ -69,13 +69,24 @@ export interface AugmentNameFingerprint {
   readonly bits: Uint8Array;
 }
 
+/**
+ * 识别出的名字类别。
+ *
+ * · 缺省 = 常规海克斯（有 dataset 图鉴 ID，走档位表）；
+ * · `'stat-anvil'` = 局内事件奖励「属性锻造器」（非海克斯，无官方 ID/档位/选取率）。
+ */
+export type AugmentNameKind = 'stat-anvil';
+
 /** 匹配结果。 */
 export interface AugmentNameMatch {
-  readonly augmentId: number;
+  /** 属性锻造器没有海克斯 ID → 显式 `null`（绝不伪造正数 id）。 */
+  readonly augmentId: number | null;
   readonly name: string;
   readonly score: number;
   /** 与次高（**排除同名者**）的分差。 */
   readonly margin: number;
+  /** 仅非海克斯奖励（属性锻造器）才带；常规海克斯缺省。 */
+  readonly kind?: AugmentNameKind;
 }
 
 /** 名字带矩形（在**截屏归一化**坐标系里，相对整帧）。 */
