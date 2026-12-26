@@ -30,6 +30,7 @@ import {
   formatStatDate,
   type DataUpdatePhase,
   type DataUpdatePromptText,
+  type NameEntry,
 } from '@hexbox/vision';
 import {
   fetchLatestStatDate,
@@ -74,11 +75,17 @@ export interface DataUpdateFlowDeps {
   /** 结果弹窗（成功/失败/取消三种；同样注入）。 */
   readonly showResult: (ok: boolean, text: DataUpdateDialogText) => Promise<void>;
   readonly now?: () => Date;
+  /**
+   * 读取随包/仓库的 OCR 名字指纹资源（`name-fingerprints.json`，不是统计 data）。
+   * 缺失/读取失败返回 null 即可；同步会用旧模板包 names 兜底并继续，不阻断。
+   */
+  readonly loadBundledNameFingerprints?: () => Promise<readonly NameEntry[] | null>;
   /** 自测注入点：默认走 `runDefaultSync`（真实网络）。 */
   readonly runSync?: (options: {
     readonly storeRoot: string;
     readonly signal: AbortSignal;
     readonly onProgress: (progress: SyncProgress) => void;
+    readonly bundledNameFingerprints?: readonly NameEntry[];
   }) => Promise<SyncReport>;
   /** 自测注入点：默认走 `fetchLatestStatDate`（真实网络）。 */
   readonly checkUpstream?: () => Promise<StatDateCheck>;
@@ -263,6 +270,15 @@ export function createDataUpdateFlow(deps: DataUpdateFlowDeps): DataUpdateFlow {
     let report: SyncReport | null = null;
     let thrown: string | null = null;
     try {
+      let bundledNames: readonly NameEntry[] | null = null;
+      if (deps.loadBundledNameFingerprints) {
+        try {
+          bundledNames = await deps.loadBundledNameFingerprints();
+        } catch (err) {
+          // 名字指纹资源读不到只影响名字库（旧模板包仍可用），绝不能让整个同步失败。
+          log(`⚠ 读取名字指纹资源失败（${stateText(err)}）—— 本次同步不使用随包资源`);
+        }
+      }
       const run =
         deps.runSync ??
         ((options) =>
@@ -270,6 +286,9 @@ export function createDataUpdateFlow(deps: DataUpdateFlowDeps): DataUpdateFlow {
             storeRoot: options.storeRoot,
             signal: options.signal,
             onProgress: options.onProgress,
+            ...(options.bundledNameFingerprints !== undefined
+              ? { bundledNameFingerprints: options.bundledNameFingerprints }
+              : {}),
           }));
       report = await run({
         storeRoot: deps.dataDir,
@@ -281,6 +300,9 @@ export function createDataUpdateFlow(deps: DataUpdateFlowDeps): DataUpdateFlow {
             ...progressCounts(progress),
           });
         },
+        ...(bundledNames !== null && bundledNames.length > 0
+          ? { bundledNameFingerprints: bundledNames }
+          : {}),
       });
     } catch (err) {
       thrown = stateText(err);

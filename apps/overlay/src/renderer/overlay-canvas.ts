@@ -14,6 +14,8 @@
  *     否则按 hasData 取绿/灰（hasData=false 灰色「暂无数据」,绝不猜一个数字）
  *   - `tier` 样式 = 发光层 + 深色描边 + 字母本体 + 尖括号折线 + 选取率行，
  *     几何/颜色/字号全部由 `plan.tier` 给（含尖括号的**折线点**，与离线预览逐点一致）
+ *   - `stat-anvil` 样式 = 属性锻造器**中性徽标**（深色圆角底 + 两行居中：
+ *     「属性锻造器」/「非海克斯」，无档位字母、无选取率；锚点/颜色/字号仍全来自 `plan`）
  *   - inactive 时清空画布（透明）
  *   - 坐标 = **窗口内**逻辑 DIP（主进程在推送时已把屏幕绝对坐标平移过来，
  *     见 main/label-overlay.ts）；画布位图尺寸 = 窗口内尺寸 × DPR
@@ -208,6 +210,22 @@ function draw(msg: VisionMsg): void {
 
     if (plan.tier) {
       drawTierTag(ctx, plan.tier, l.text, l.sub);
+      continue;
+    }
+
+    if (plan.style === 'stat-anvil' || plan.style === 'neutral-hex') {
+      // 两行中性徽标（属性锻造器 / 已识别但暂无官方档位的海克斯）：两行都居中
+      // （与 `label` 的右上角小字不同），颜色/锚点/字号全部来自 `labelBoxPlan()`，
+      // 这里只负责按计划画，不自行拼文案/选色。
+      ctx.fillStyle = plan.accentColor;
+      ctx.textBaseline = plan.textBaseline;
+      ctx.textAlign = 'center';
+      ctx.font = plan.font;
+      ctx.fillText(l.text, plan.textX, plan.textY);
+      ctx.fillStyle = plan.subColor;
+      ctx.font = plan.subFont;
+      ctx.fillText(l.sub, plan.subX, plan.subY, plan.subMaxWidth);
+      ctx.textAlign = 'left';
       continue;
     }
 

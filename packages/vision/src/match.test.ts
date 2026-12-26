@@ -17,6 +17,7 @@ import {
   normalizeGray,
   prepareTemplates,
   similarity,
+  templateGroupOf,
 } from './match.ts';
 
 /* ------------------------------------------------------------------ */
@@ -169,8 +170,20 @@ test('similarity：长度不一致返回 0（不抛错）', () => {
 /* ------------------------------------------------------------------ */
 
 /** 测试内构造模板（生产模板是构建期生成物，运行时只做比较，见 templates.ts）。 */
-function makeTestTemplate(championId: number, gray: Uint8Array, size: number) {
-  return { championId, size, gray };
+function makeTestTemplate(
+  championId: number,
+  gray: Uint8Array,
+  size: number,
+  name?: string,
+  alias?: string,
+) {
+  return {
+    championId,
+    size,
+    gray,
+    ...(name === undefined ? {} : { name }),
+    ...(alias === undefined ? {} : { alias }),
+  };
 }
 
 const TEMPLATES = prepareTemplates([
@@ -247,4 +260,91 @@ test('matchChampionCareful：单个模板时不做区分度校验（无第二名
   const m = matchChampionCareful(patternGray(SIZE, 1), one);
   assert.ok(m);
   assert.equal(m!.championId, 266);
+});
+
+/* ------------------------------------------------------------------ */
+/* 同英雄重复模板（基础 / 变体 ID）与 margin                             */
+/* ------------------------------------------------------------------ */
+
+test('prepareTemplates：同名不同 ID 模板归为一组；缺 name 回退 championId', () => {
+  const prepared = prepareTemplates([
+    makeTestTemplate(60, patternGray(SIZE, 1), SIZE, ' 蜘蛛女皇 '),
+    makeTestTemplate(60060, patternGray(SIZE, 1), SIZE, '蜘蛛女皇'),
+    makeTestTemplate(1, patternGray(SIZE, 2), SIZE),
+    makeTestTemplate(2, patternGray(SIZE, 3), SIZE),
+  ]);
+  assert.equal(templateGroupOf(prepared[0]!), templateGroupOf(prepared[1]!));
+  assert.notEqual(templateGroupOf(prepared[0]!), templateGroupOf(prepared[2]!));
+  assert.equal(templateGroupOf(prepared[2]!), 'id:1');
+  assert.equal(templateGroupOf(prepared[3]!), 'id:2');
+});
+
+test('prepareTemplates：显示名不同但 alias 相同（改名变体）也归为一组', () => {
+  const prepared = prepareTemplates([
+    makeTestTemplate(3, patternGray(SIZE, 1), SIZE, '正义巨像', 'Galio'),
+    makeTestTemplate(60003, patternGray(SIZE, 1), SIZE, '哨兵之殇', 'Jade_Galio'),
+    makeTestTemplate(60, patternGray(SIZE, 1), SIZE, '蜘蛛女皇', 'Elise'),
+  ]);
+  assert.equal(templateGroupOf(prepared[0]!), templateGroupOf(prepared[1]!));
+  assert.notEqual(templateGroupOf(prepared[0]!), templateGroupOf(prepared[2]!));
+  // alias（去 Jade_ 前缀）优先于本地化 name
+  assert.match(templateGroupOf(prepared[0]!), /^alias:galio$/);
+});
+
+test('matchChampionCareful：同 alias 的改名变体同分模板也不充当第二名', () => {
+  const dup = prepareTemplates([
+    makeTestTemplate(3, patternGray(SIZE, 1), SIZE, '正义巨像', 'Galio'),
+    makeTestTemplate(60003, patternGray(SIZE, 1), SIZE, '哨兵之殇', 'Jade_Galio'),
+    makeTestTemplate(1, patternGray(SIZE, 2), SIZE, '黑暗之女', 'Annie'),
+  ]);
+  const m = matchChampionCareful(patternGray(SIZE, 1), dup);
+  assert.ok(m);
+  assert.equal(m!.championId, 3);
+});
+
+test('matchChampionCareful：同英雄同分模板不充当「第二名」（8 对重复模板回归）', () => {
+  // 2026-12-25 的 261 模板包：60 / 60060 蜘蛛女皇两张模板归一化后完全相同。
+  // 旧逻辑把它们当两个英雄，分差 0 < minMargin → 永远「区分度不足」。
+  const dup = prepareTemplates([
+    makeTestTemplate(60, patternGray(SIZE, 1), SIZE, '蜘蛛女皇'),
+    makeTestTemplate(60060, patternGray(SIZE, 1), SIZE, '蜘蛛女皇'),
+    makeTestTemplate(1, patternGray(SIZE, 2), SIZE, '黑暗之女'),
+  ]);
+  const m = matchChampionCareful(patternGray(SIZE, 1), dup);
+  assert.ok(m, '同英雄重复模板不应把真实可认的英雄拒掉');
+  assert.equal(m!.championId, 60);
+  assert.ok(m!.score > 0.99);
+});
+
+test('matchChampionCareful：不同英雄同图同分仍被 margin 拒绝（宁漏勿错）', () => {
+  const dup = prepareTemplates([
+    makeTestTemplate(60, patternGray(SIZE, 1), SIZE, '甲'),
+    makeTestTemplate(60060, patternGray(SIZE, 1), SIZE, '甲'),
+    makeTestTemplate(61, patternGray(SIZE, 1), SIZE, '乙'),
+  ]);
+  assert.equal(matchChampionCareful(patternGray(SIZE, 1), dup), null);
+});
+
+test('matchChampionCareful：缺 name 时仍按 championId 分组，重复模板照旧被拒', () => {
+  const dup = prepareTemplates([
+    makeTestTemplate(100, patternGray(SIZE, 1), SIZE),
+    makeTestTemplate(101, patternGray(SIZE, 1), SIZE),
+  ]);
+  assert.equal(matchChampionCareful(patternGray(SIZE, 1), dup), null);
+});
+
+test('matchChampionCareful：同组重复模板不掩盖其他英雄的紧邻分差', () => {
+  const base = patternGray(SIZE, 1);
+  const near = base.slice();
+  near[0] = near[0]! > 127 ? 40 : 210; // 改一个像素：仍高度相似但不相同
+  const otherScore = matchChampion(base, prepareTemplates([makeTestTemplate(61, near, SIZE)]));
+  assert.ok(otherScore && otherScore.score >= 0.85, '对照图应过最低分');
+  assert.ok(1 - otherScore.score < 0.10, '对照图应与模板差距很小（margin 不足）');
+
+  const dup = prepareTemplates([
+    makeTestTemplate(60, base, SIZE, '甲'),
+    makeTestTemplate(60060, base, SIZE, '甲'),
+    makeTestTemplate(61, near, SIZE, '乙'),
+  ]);
+  assert.equal(matchChampionCareful(base, dup), null);
 });

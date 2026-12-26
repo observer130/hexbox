@@ -61,6 +61,10 @@ import {
   AUGMENT_CLEAR_REASONS,
   AUGMENT_CLOSE_CONFIRM_MS,
   AUGMENT_REROLL_THRESHOLD,
+  AUGMENT_NEUTRAL_LABEL_SUBTEXTS,
+  AUGMENT_NEUTRAL_LABEL_TEXT,
+  STAT_ANVIL_LABEL_SUBTEXT,
+  STAT_ANVIL_LABEL_TEXT,
   advanceRerollBaseline,
   apiCaptureInterval,
   augmentChainStopKeepsLabelsLine,
@@ -73,7 +77,6 @@ import {
   augmentStopClearsLabels,
   augmentTierLabelsLocked,
   augmentTierTable,
-  augmentWithholdReason,
   augmentWithholdReasonLabel,
   createAugmentTrigger,
   createCadencePolicy,
@@ -82,7 +85,6 @@ import {
   consumePendingRecognition,
   decideOpenRecognitionRetry,
   decideReportGate,
-  decideRerollRetry,
   findPendingRecognition,
   fingerprintDistance,
   formatApiTraceLine,
@@ -91,17 +93,25 @@ import {
   lookupAugmentTier,
   makeScreenGeometry,
   mergeRefreshedCards,
+  neutralHexLabelTip,
+  neutralHexLabels,
   panelGateEvidence,
-  releaseRerollRetryBudget,
   reportDropReasonLabel,
   reportFrameSize,
   rerolledCardIndices,
+  resolveAugmentLabel,
+  statAnvilLabelTip,
+  statAnvilLabels,
+  stableRerollRetryIndices,
+  toScreenNeutralHexLabels,
+  toScreenStatAnvilLabels,
   toScreenTierLabels,
   withLogOffset,
   type AugmentBadgeAlign,
   type AugmentBadgeSize,
   type AugmentClearReason,
   type AugmentCardFingerprint,
+  type AugmentNeutralReason,
   type AugmentSessionFramePayload,
   type AugmentWithholdReason,
   type CadenceMode,
@@ -114,6 +124,8 @@ import {
   type Rect,
   type ReportDropReason,
   type RerollCardState,
+  type ScreenStatAnvilLabel,
+  type ScreenNeutralHexLabel,
   type ScreenAugmentTierLabel,
   // 悬停提示框文案（纯函数；海克斯那条的口径说明在 vision 里单测锁死）
   augmentTierLabelTip,
@@ -245,6 +257,14 @@ const API_TRACE = ((): boolean => {
  * 代价（玩家看清三张卡再点刷新远超这个时间），却能挡掉一次白跑的 OCR。
  */
 const REROLL_SETTLE_MS = 600;
+/**
+ * 一轮刷新里，一张卡最多用几次「稳定帧重认」。
+ *
+ * 设计上的上限，避免认不出的卡无限重试；重试只在 `stableRerollRetryIndices`
+ * 判为"相邻两帧基本一致且已成形"的帧上发生（未用真机逐帧证据证明必要性）。
+ * 仍认不出就留空，下一轮刷新重新计。
+ */
+const REROLL_RETRY_LIMIT = 3;
 
 /** 超过这个年龄的帧直接丢弃（取证阻塞期间的排队帧，画面已过期）。 */
 const STALE_FRAME_MS = 1500;
@@ -383,6 +403,9 @@ export interface AugmentRecognizedRow {
  *   · 否则 `withholdReason` 是稳定的机器可读原因码（`vision/augment-withhold-reason.ts`），
  *     优先级：`card-unrecognized` > `champion-unknown` > `tier-table-empty` >
  *     `augment-not-in-table` > `coordinates-unavailable`。
+ *   · `neutralReason` 非 null ⇔ 本次画的是“已识别常规海克斯、但当前英雄暂无官方
+ *     档位”的中性徽标（此时 `withholdReason === null`、`tier === null`、
+ *     `pickRate === null`）；旧的 withhold 原因码含义不变。
  * `rect` / `screen` 是"**有可画内容时**算出的矩形"：`screen` 只在真的推送了才有值；
  * `drawn` 的语义是**屏幕上真的画了**（旧实现只看 `labels`，缺帧尺寸/几何时
  * `drawn:true` 而屏幕空白，正是 P0 要修的可观测性缺口）。
@@ -397,11 +420,19 @@ export interface AugmentLabelItemRow {
   readonly drawn: boolean;
   /** `null` = 真的推送了；否则为没画的机器可读原因码。 */
   readonly withholdReason: AugmentWithholdReason | null;
+  /** 非 `null` ⇔ 本次画了“已识别海克斯但当前英雄无官方档位”的中性徽标。 */
+  readonly neutralReason: AugmentNeutralReason | null;
   /** 标签矩形（截屏归一化）。 */
   readonly rect: Rect | null;
-  /** 屏幕逻辑坐标（DIP）；算不出为 null。 */
-  readonly screen: ScreenAugmentTierLabel | null;
+  /** 屏幕逻辑坐标（DIP）；算不出为 null。强度徽标 / 属性锻造器 / 已识别未评级中性徽标三选一。 */
+  readonly screen: ScreenAugmentLabel | null;
 }
+
+/** 屏幕逻辑坐标下的可画标签：海克斯强度评级 OR 属性锻造器 OR 已识别未评级海克斯（互斥）。 */
+export type ScreenAugmentLabel =
+  | ScreenAugmentTierLabel
+  | ScreenStatAnvilLabel
+  | ScreenNeutralHexLabel;
 
 /** 本帧用的整排行基准（一块面板里所有事件必须逐位相同）。 */
 export interface AugmentLabelRowBandRow {
@@ -937,6 +968,22 @@ export class AugmentController {
    * 查不到 → 标签上只少那一行（字母照画）。
    */
   private pickRateTable: ReadonlyMap<number, number> = new Map();
+  /**
+   * 身份解析的**代次**：每次真正发起解析 `++`，`resetSession()` 也 `++`。
+   *
+   * ⚠️ `sessionToken` 在 `stop()` 里归零，下一次 `start()` 不给令牌时又拿到同一个号
+   *（1）—— 只比会话令牌的话，上一局还在 `await` 的认英雄结果回来时会被当成
+   *"仍是当前会话"，把上一局的英雄/强度表写进新一局。`await` 返回后先比代次：
+   *   不是最新一次尝试（或已经收工）就整条丢弃，绝不写任何状态。
+   */
+  private identityAttempt = 0;
+  /**
+   * `currentCards` 是哪一块面板的识别结果（对应 `panelEpoch`）。
+   *
+   * 身份解析晚到时"按新表重绘"必须只画**当前面板**已有的识别结果；上一块面板
+   * 留在 `currentCards` 里的旧卡（关闭边沿不清它）绝不能拿来出图。
+   */
+  private currentCardsEpoch = -1;
 
   /* ── 当前这一批卡片与行基准锁 ── */
   private currentCards: readonly RerollCardState[] = [];
@@ -965,13 +1012,13 @@ export class AugmentController {
   private watchingSinceMs = 0;
   private rerollCount = 0;
   /**
-   * 本块面板里"已经重试过一次"的卡片序号（见 `decision`/`augment-reroll-retry.ts`）。
+   * 本轮刷新里，每张卡**已经真正发出**的「稳定帧重认」次数。
    *
-   * 额度只有一次：刷新后第一次查不到强度 → 保留旧标签并排队重认；
-   * 第二次仍查不到 → 真的清掉那张卡的标签（底线）。
+   * 只在 `flushRerollRetry` 通过 `stableRerollRetryIndices` 的稳定判据、真的
+   * 发出重认时才 +1 —— 不稳定帧只是等，不消耗额度。
    */
-  private retriedRerollCards = new Set<number>();
-  /** 排队中的"用稳定帧再认一次"的卡片序号（下一次采样 flush）。 */
+  private rerollRetryAttempts = new Map<number, number>();
+  /** 排队中的"等稳定帧再认一次"的卡片序号。 */
   private pendingRerollRetry: number[] = [];
   /** 这次重认**之前**的基线（单调保护用；只在一次重随判定时短暂有效）。 */
   private lastRerollPreviousBaseline: readonly (AugmentCardFingerprint | null)[] | null = null;
@@ -1398,6 +1445,25 @@ export class AugmentController {
 
   /** 每次 `start()` 重建全部跨帧状态（一块新面板、一局新比赛）。 */
   private resetSession(): void {
+    // 跨局：上一局的英雄身份 / 强度表 / 选取率表必须全部清掉 —— 新局还没认出
+    // 英雄之前只能是 champion-unknown（宁可不画），绝不能拿上一局的表画这一局的卡。
+    // 每局英雄可能不同（`view` 里由 `onIdentity` 更新，身份来自 `me`），所以这三样
+    // 都是逐局状态，不是启动一次就定死的常量。
+    this.championId = 0;
+    this.championIdentity = {
+      championId: 0,
+      source: 'none',
+      matchedBy: '',
+      championName: '',
+      championAlias: '',
+      reason: '尚未解析（链路刚启动）',
+    };
+    this.tierTable = new Map();
+    this.pickRateTable = new Map();
+    // 作废上一局所有在途的身份解析（见 identityAttempt 的说明）
+    this.identityAttempt++;
+    // `currentCards` 已清空、面板纪元归零 → 任何"身份晚到重绘"/旧报告都不得出图
+    this.currentCardsEpoch = -1;
     this.apiRows = [];
     this.apiMisses = 0;
     this.apiFallback = false;
@@ -1428,7 +1494,7 @@ export class AugmentController {
     this.lastFrameFingerprints = null;
     this.lastFrameSize = null;
     this.watchingSinceMs = 0;
-    this.retriedRerollCards.clear();
+    this.rerollRetryAttempts.clear();
     this.pendingRerollRetry = [];
     this.lastRerollPreviousBaseline = null;
     this.lastRerollDetectionFingerprints = null;
@@ -1610,6 +1676,10 @@ export class AugmentController {
    */
   private async refreshTierTable(live: AugmentLiveData | null): Promise<boolean> {
     if (this.championId > 0) return this.tierTable.size > 0;
+    // 这次尝试的代次在第一个 await 之前占下：await 回来后只有"我还是最新一次
+    // 尝试、且还在跑"才允许写身份/强度表 —— resetSession() 与新一轮解析都会 ++，
+    // 上一局迟到的结果自动作废，绝不跨局污染（stop→start 后 sessionToken 会复用）。
+    const attempt = ++this.identityAttempt;
     // ⚠️ 认英雄是**注入**的（缺省 = LCU + 2999 的 `resolveMyChampionIdentity`）：
     //    回放没有 LCU/2999，但会话里存了那一局的身份留档 —— 否则回放会"认不出英雄
     //    → 一张标签都不画"，测出来的就不是"标签对不对"而是"环境有没有"。
@@ -1620,8 +1690,13 @@ export class AugmentController {
           // ⚠️ pixel 模式下 live 为 null，但**不能**因此不查 2999：它是英雄身份的权威来源
           live: live ?? this.liveClient(),
         });
+    if (!this.isRunning || attempt !== this.identityAttempt) return false;
     this.championIdentity = identity;
     if (identity.championId <= 0) {
+      // 认不出本局英雄 → 保持空表（champion-unknown）。绝不能留上一局的表在这儿。
+      this.championId = 0;
+      this.tierTable = new Map();
+      this.pickRateTable = new Map();
       // 明确说清"为什么这次没有标签"——真机排查只看这一行
       this.warnLine(
         `[augment] 未能确定本局英雄（${identity.reason}）→ 不画标签` +
@@ -1645,7 +1720,38 @@ export class AugmentController {
     );
     // 会话录制：把身份留档补写进 `session.json`（回放靠它组强度表）
     this.deps.observer?.onIdentity?.({ id: this.championId, source: identity.source, name: hero });
+    // 识别报告可能先于身份解析回来（那时判了 champion-unknown，一张不画）：现在表
+    // 就绪了、当前面板这批卡的结果还热着 → 立刻按新表重绘，不必等下一次报告。
+    this.redrawLabelsAfterIdentity();
     return this.tierTable.size > 0;
+  }
+
+  /**
+   * 身份解析完成后的补画：面板还开着，且**当前这一块面板**的识别结果已经回来了
+   *（`currentCardsEpoch` 对齐当前 `panelEpoch`，防上一块面板的旧卡被拿来出图）。
+   *
+   * 典型时序（新一局）：开边沿先发识别 → 报告先到、英雄还没认出来 → 判
+   * `champion-unknown` 整批不画 → 随后 `refreshTierTable()` 解析出本局英雄 →
+   * 这里立刻按新表重绘。否则标签要等下一次重随/下一块面板才恢复（真机现象）。
+   */
+  private redrawLabelsAfterIdentity(): void {
+    if (!this.isRunning || this.tracker.state !== 'open') return;
+    if (this.currentCardsEpoch !== this.panelEpoch) return;
+    if (this.currentCards.length === 0) return;
+    this.logLine('[augment] 身份解析完成 → 按本局英雄强度表重绘当前标签');
+    this.drawTierLabels({
+      origin: 'open',
+      tookMs: 0,
+      rep: {
+        ok: true,
+        reason: '身份解析完成 → 按本局英雄强度表重绘',
+        cards: [],
+        tookMs: 0,
+        ...(this.lastFrameSize ?? {}),
+        origin: 'open',
+        fingerprints: [],
+      },
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -1699,9 +1805,13 @@ export class AugmentController {
     );
     // 面板停留期间的**单卡刷新**检测：指纹来自渲染端（门控分辨率、冻结矩形）。
     // 放在 handleReading 之后：那时状态/边沿已经更新（只在 open 时判）。
+    //
+    // 先记下**本帧之前的上一帧**指纹：maybeDetectReroll 会把 lastFrameFingerprints
+    // 覆盖成这一帧，而 flushRerollRetry 的"稳定帧"判据是「本帧 ≈ 上一帧」。
+    const previousFingerprints = this.lastFrameFingerprints;
     this.maybeDetectReroll(f);
-    // 上一步若判定"刷新后第一次没查出强度"，这里在**下一帧**（稳定帧）补认一次
-    this.flushRerollRetry(f);
+    // 上一步若判定"刷新后没查出强度"，这里只等**稳定帧**再认一次（不稳定帧不耗额度）
+    this.flushRerollRetry(f, previousFingerprints);
   }
 
   /** 门控读数共有逻辑：计数 + 节流/触发 + 边沿处置（流与一次性截屏**同一段**）。 */
@@ -1830,8 +1940,8 @@ export class AugmentController {
       // 基线必须对应"屏幕上画的是哪颗海克斯"那一帧，不能随便取一帧。
       this.baselineFingerprints = null;
       this.lastFrameFingerprints = null;
-      // "重认一次"的额度与排队也是**每块面板各自一份**（绝不许跨面板复用）
-      this.retriedRerollCards.clear();
+      // "稳定帧重认"的额度与排队也是**每块面板各自一份**（绝不许跨面板复用）
+      this.rerollRetryAttempts.clear();
       this.pendingRerollRetry = [];
       this.noFingerprintFrames = 0;
       this.noFingerprintLogged = false;
@@ -2072,84 +2182,62 @@ export class AugmentController {
       // **只替换变化的那几张**：其余卡原样保留；认不出/取不到 → 该卡 augmentId 置 null
       // → 本次推送里它的标签消失（其余两张不受影响）。
       //
-      // ⚠️ 但**第一次失败不清**（真机：标签闪一下又回来 —— 两次 OCR 结果一模一样，
-      // 差别只在"这一次查表查不到"）：给一次重试机会、先保住上一帧的标签，
-      // 用下一张稳定帧再认一次；**第二次仍失败才真的清**（底线，见
-      // `vision/augment-reroll-retry.ts` 与它的单测）。
+      // 旧实现"第一次失败先保留上一帧的标签"等重试，保住的正是**上一颗海克斯的
+      // 档位/名字** —— 它挂在新卡上 = 显示错数据（用户报的"刷新后标签不跟着变"，
+      // 真机日志：新卡"家园卫士"上仍挂着旧的"巫妖大脑 S"）。现在旧标签在
+      // `maybeDetectReroll` 确认换新时就已**立即失效**；这里只按本次重认结果
+      // 合并：认不出 → **不画那张卡**（该英雄官方强度表没有这颗海克斯时也一样，
+      // 只是合法地不画，并非识别失败）。
+      // 重认失败只排队等**相邻两帧基本一致**的帧（`stableRerollRetryIndices`，
+      // 设计上的稳定帧保护，非真机实证）；不稳定帧不消耗重试额度。认出来 →
+      // 新标签 + 清掉该卡这一轮计数（下一轮刷新重新计）。
       const refreshed = rep.refreshed ?? [];
-      const before = this.currentCards;
-      const merged = mergeRefreshedCards(before, refreshed, cards);
-      /** 本次"会掉标签"的卡：本来有标签 + 重认后查不到强度。 */
-      const wouldDrop = refreshed.filter((index) => {
-        const hadLabel = lookupAugmentTier(this.tierTable, before[index]?.augmentId ?? null) !== null;
-        const nowNull = lookupAugmentTier(this.tierTable, merged[index]?.augmentId ?? null) === null;
-        return hadLabel && nowNull;
+      const merged = mergeRefreshedCards(this.currentCards, refreshed, cards);
+      this.currentCards = merged;
+      // 属性锻造器（kind='stat-anvil'）本来就没有海克斯 ID：它算「已认出」，不应该
+      // 被后续的 reroll 重试当成"认不准"再跑一遍。
+      const unresolved = refreshed.filter((index) => {
+        const c = merged[index];
+        return c === undefined || (c.augmentId == null && c.kind !== 'stat-anvil');
       });
-      const plan = decideRerollRetry({
-        refreshed,
-        wouldDrop,
-        retried: [...this.retriedRerollCards],
-      });
-      for (const index of plan.retry) this.retriedRerollCards.add(index);
-      this.currentCards =
-        plan.retry.length === 0
-          ? merged
-          : merged.map((c, i) => (plan.retry.includes(i) ? (before[i] ?? c) : c));
-      // ⚠️ **累加**而不是覆盖：两次重随在同一帧内先后被判定时，覆盖会让前一张卡的
-      //    重试被丢掉 → 那张卡会一直挂着**旧字母**（"显示错数据"，绝不允许）。
-      this.pendingRerollRetry = [...new Set([...this.pendingRerollRetry, ...plan.retry])];
-      // 这一次重认**已经落地**的卡（重新有了可画内容、且没在排队重试）→ 归还重试额度。
-      // 同一块面板里同一张卡可能被刷新多轮（录制 20261115-144032 就出现过两轮：
-      // 544.2s 只换卡 2、551.4s 三张全换）；额度不归还的话，第二轮那张卡第一次查不到
-      // 强度就会被直接判 drop → 标签当场消失（用户报的"第二轮出现的卡片不显示标签"）。
-      const resolvedCards = refreshed.filter(
-        (index) =>
-          !plan.retry.includes(index) &&
-          lookupAugmentTier(this.tierTable, this.currentCards[index]?.augmentId ?? null) !== null,
+      const retriable = unresolved.filter(
+        (index) => (this.rerollRetryAttempts.get(index) ?? 0) < REROLL_RETRY_LIMIT,
       );
-      if (resolvedCards.length > 0) {
-        this.retriedRerollCards = new Set(
-          releaseRerollRetryBudget([...this.retriedRerollCards], resolvedCards),
-        );
+      this.pendingRerollRetry = [
+        ...new Set([...this.pendingRerollRetry.filter((i) => !refreshed.includes(i)), ...retriable]),
+      ];
+      for (const index of refreshed) {
+        const c = merged[index];
+        if (c?.augmentId != null || c?.kind === 'stat-anvil') this.rerollRetryAttempts.delete(index);
       }
       // 真机一眼可判的一行：卡几 → 重认成了什么
       const outcome = refreshed.map((index) => {
-        if (plan.retry.includes(index)) {
-          return `卡${index + 1} → 这次没查出强度（先保留上一帧标签，下一帧用稳定帧再认一次）`;
-        }
-        const c = this.currentCards[index];
-        const tier = lookupAugmentTier(this.tierTable, c?.augmentId ?? null);
-        const pick = lookupAugmentPickRate(this.pickRateTable, c?.augmentId ?? null);
+        const c = merged[index];
+        const isStatAnvil = c?.kind === 'stat-anvil';
+        const tier = isStatAnvil ? null : lookupAugmentTier(this.tierTable, c?.augmentId ?? null);
+        const pick = isStatAnvil
+          ? null
+          : lookupAugmentPickRate(this.pickRateTable, c?.augmentId ?? null);
         return (
-          `卡${index + 1} → ${tier ?? '不画（认不出/查不到强度）'}` +
+          `卡${index + 1} → ${
+            isStatAnvil ? `${STAT_ANVIL_LABEL_TEXT}（${STAT_ANVIL_LABEL_SUBTEXT}）` : (tier ?? '不画（认不出/查不到强度）')
+          }` +
           (tier !== null && pick !== null && pick > 0 ? `（选取率 ${(pick * 100).toFixed(1)}%）` : '') +
-          (c?.name ? `（${c.name}）` : '')
+          (c?.name ? `（${c.name}）` : '') +
+          (retriable.includes(index) ? '（没认出 → 等稳定帧再认一次）' : '')
         );
       });
       this.logLine(
         `[augment] 检测到${refreshed.map((i) => `卡${i + 1}`).join('/')} 刷新 → 重新识别` +
           `（${rep.tookMs.toFixed(0)}ms）→ ${outcome.join('，')}`,
       );
-      // **每一次"标签消失"都要有一行原因**（这是用户复现时唯一能定位的线索）：
-      // 重随之后那张卡认不出（识别问题）/ 查不到强度（数据覆盖问题）必须分开写。
-      // 之前那张卡本来就没有标签时不打 —— 别在日志里造出"清空"假事件。
-      //（`retry` 的那些卡这里会把旧值保留着 → `augmentClearReasonForRefreshedCard`
-      //  查到强度非空 → 自动跳过，不会打出假"清空"。）
-      for (const index of refreshed) {
-        const c = this.currentCards[index];
-        const reason = augmentClearReasonForRefreshedCard(
-          c?.augmentId ?? null,
-          lookupAugmentTier(this.tierTable, c?.augmentId ?? null),
-        );
-        if (reason === null) continue;
-        const hadLabel = lookupAugmentTier(this.tierTable, before[index]?.augmentId ?? null) !== null;
-        if (!hadLabel) continue;
-        this.logLine(`[augment] ${augmentClearLogLine(reason, `卡${index + 1}`)}`);
-      }
     } else {
       // 开边沿：整批替换
       this.currentCards = cards;
     }
+    // 记下当前这批卡属于哪一块面板：身份晚到的"按新表重绘"只允许画当前面板的结果，
+    // 关闭边沿不清 `currentCards`，所以必须靠纪元对齐防上一块面板的旧卡被拿来出图。
+    this.currentCardsEpoch = this.panelEpoch;
 
     // 基线 = 本次识别之后、**当前冻结取样矩形**下的每卡指纹（渲染端一起回传）。
     // 有了它，下一帧起的比对才有"屏幕上是哪颗海克斯"这个参照。
@@ -2214,6 +2302,9 @@ export class AugmentController {
       pickRates: this.pickRateTable,
     });
     const labels = row.labels;
+    // 属性锻造器（非海克斯）奖励：**独立于** `augmentTierLabelsLocked()`（不参与 rowLock /
+    // 档位表 / 英雄强度表），只按 `kind === 'stat-anvil'` 生成中性徽标。
+    const anvilLabels = statAnvilLabels(this.currentCards);
     if (!wasLocked && row.rowLock) {
       this.rowLockAtMs = this.now() - this.startedAt;
       this.logLine(
@@ -2244,30 +2335,61 @@ export class AugmentController {
       readonly tier: string | null;
       readonly pickRate: number | null;
       readonly withholdReason: AugmentWithholdReason | null;
+      readonly neutralReason: AugmentNeutralReason | null;
     }[] = [];
     for (const [i, c] of this.currentCards.entries()) {
-      const tier = lookupAugmentTier(this.tierTable, c.augmentId);
-      const pick = lookupAugmentPickRate(this.pickRateTable, c.augmentId);
-      const withholdReason = augmentWithholdReason({
+      const isStatAnvil = c.kind === 'stat-anvil';
+      const tier = isStatAnvil ? null : lookupAugmentTier(this.tierTable, c.augmentId);
+      const pick = isStatAnvil ? null : lookupAugmentPickRate(this.pickRateTable, c.augmentId);
+      const { withholdReason, neutralReason } = resolveAugmentLabel({
         augmentId: c.augmentId,
+        kind: c.kind,
+        name: c.name,
         championKnown,
         tierTableSize,
         tier,
         frameSize,
         geometryReady,
       });
-      verdicts.push({ tier, pickRate: pick, withholdReason });
+      verdicts.push({ tier, pickRate: pick, withholdReason, neutralReason });
       if (withholdReason === null) {
-        this.logLine(
-          `[augment] 标签：卡${i + 1} → ${tier}` +
-            `（选取率 ${pick === null ? '查不到→那一行不画' : `${(pick * 100).toFixed(1)}%`}）` +
-            (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
-        );
+        if (isStatAnvil) {
+          // 中性标签：无档位、无选取率、无百分比；日志也只陈述类别与「非海克斯」。
+          this.logLine(
+            `[augment] 中性标签：卡${i + 1} → ${STAT_ANVIL_LABEL_TEXT}` +
+              `（${STAT_ANVIL_LABEL_SUBTEXT}；无官方强度/选取率数据，不显示评级）` +
+              (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
+          );
+        } else if (neutralReason !== null) {
+          // 已识别的常规海克斯，但当前英雄官方表为空 / 未收录：只画中性徽标。
+          // 文案里没有档位字母/百分比/选取率，日志里原因码照实写出。
+          this.logLine(
+            `[augment] 中性标签：卡${i + 1} → ${AUGMENT_NEUTRAL_LABEL_TEXT}` +
+              `（${AUGMENT_NEUTRAL_LABEL_SUBTEXTS[neutralReason]}；${neutralReason}；` +
+              '无官方强度/选取率数据，不显示评级）' +
+              (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
+          );
+        } else {
+          this.logLine(
+            `[augment] 标签：卡${i + 1} → ${tier}` +
+              `（选取率 ${pick === null ? '查不到→那一行不画' : `${(pick * 100).toFixed(1)}%`}）` +
+              (c.name !== null && c.name !== undefined ? `（${c.name}）` : ''),
+          );
+        }
       } else {
         // 档位查到了、只是缺帧尺寸/几何（`coordinates-unavailable`）→ 注明
         // "字母有、只是算不出坐标"，与"没有可画内容"区分开（旧日志两种都只打
         // "不画（…）"，分不出是哪一种）。
-        const note = tier !== null ? `（档位 ${tier} 已查出，缺屏幕坐标）` : '';
+        const note =
+          tier !== null
+            ? `（档位 ${tier} 已查出，缺屏幕坐标）`
+            : isStatAnvil && withholdReason === 'coordinates-unavailable'
+              ? '（中性标签已认出，缺屏幕坐标）'
+              : withholdReason === 'coordinates-unavailable' &&
+                  c.augmentId !== null &&
+                  (c.name ?? '').trim() !== ''
+                ? '（中性标签已认出，缺屏幕坐标）'
+              : '';
         this.logLine(
           `[augment] 标签：卡${i + 1} → 不画（${augmentWithholdReasonLabel(withholdReason)}）` +
             `[${withholdReason}]${note}` +
@@ -2275,14 +2397,31 @@ export class AugmentController {
         );
       }
     }
+    // 已识别的常规海克斯、但当前英雄暂无官方档位：独立于 rowLock / 档位表 / 选取率，
+    // 只按上面逐卡判定的 `neutralReason` 生成“已识别海克斯”中性徽标。
+    const neutralLabels = neutralHexLabels(
+      this.currentCards,
+      verdicts.map((v) => v.neutralReason),
+    );
     const perCard = this.currentCards.map((_, i) => {
       const verdict = verdicts[i];
-      return `卡${i + 1}=${verdict?.withholdReason === null ? (verdict.tier ?? '-') : '-'}`;
+      const card = this.currentCards[i];
+      const drawnText =
+        card?.kind === 'stat-anvil'
+          ? STAT_ANVIL_LABEL_TEXT
+          : verdict?.neutralReason !== null && verdict?.neutralReason !== undefined
+            ? AUGMENT_NEUTRAL_LABEL_TEXT
+            : (verdict?.tier ?? '-');
+      return `卡${i + 1}=${verdict?.withholdReason === null ? drawnText : '-'}`;
     });
 
     // 2) 换屏幕逻辑坐标（与 S2 同一套几何：截屏可能是显示器快照）
     let screenLabels: ScreenAugmentTierLabel[] = [];
-    if (labels.length > 0 && width > 0 && height > 0 && geo) {
+    let screenAnvilLabels: ScreenStatAnvilLabel[] = [];
+    let screenNeutralLabels: ScreenNeutralHexLabel[] = [];
+    const hasAnyLabels =
+      labels.length > 0 || anvilLabels.length > 0 || neutralLabels.length > 0;
+    if (hasAnyLabels && width > 0 && height > 0 && geo) {
       const { geo: captureGeo, kind, estimated } = makeScreenGeometry(
         { width, height },
         geo.windowPhysical,
@@ -2293,18 +2432,31 @@ export class AugmentController {
         },
       );
       screenLabels = toScreenTierLabels(labels, captureGeo);
+      screenAnvilLabels = toScreenStatAnvilLabels(anvilLabels, captureGeo);
+      screenNeutralLabels = toScreenNeutralHexLabels(neutralLabels, captureGeo);
+      const screenParts = [
+        ...screenLabels.map(
+          (s) =>
+            `${s.text}@(${s.x.toFixed(0)},${s.y.toFixed(0)}) ${s.w.toFixed(0)}x${s.h.toFixed(0)}` +
+            (s.subText !== '' ? `「${s.subText}」` : ''),
+        ),
+        ...screenAnvilLabels.map(
+          (s) =>
+            `${s.text}@(${s.x.toFixed(0)},${s.y.toFixed(0)}) ${s.w.toFixed(0)}x${s.h.toFixed(0)}` +
+            `「${s.subText}」`,
+        ),
+        ...screenNeutralLabels.map(
+          (s) =>
+            `${s.text}@(${s.x.toFixed(0)},${s.y.toFixed(0)}) ${s.w.toFixed(0)}x${s.h.toFixed(0)}` +
+            `「${s.subText}」`,
+        ),
+      ];
       this.logLine(
-        `[augment] 🏷 ${labels.length} 个标签 → 屏幕（${kind}${estimated ? '，几何为推断值' : ''}）：` +
-          screenLabels
-            .map(
-              (s) =>
-                `${s.text}@(${s.x.toFixed(0)},${s.y.toFixed(0)}) ${s.w.toFixed(0)}x${s.h.toFixed(0)}` +
-                (s.subText !== '' ? `「${s.subText}」` : ''),
-            )
-            .join(' '),
+        `[augment] 🏷 ${screenParts.length} 个标签 → 屏幕（${kind}${estimated ? '，几何为推断值' : ''}）：` +
+          screenParts.join(' '),
       );
-    } else if (labels.length > 0) {
-      const coordReason = verdicts.find((v) => v.tier !== null)?.withholdReason ?? null;
+    } else if (hasAnyLabels) {
+      const coordReason = verdicts.find((v) => v.withholdReason !== null)?.withholdReason ?? null;
       this.warnLine(
         '⚠ 识别报告没带帧尺寸（width/height）或几何未就绪 → 算不出屏幕坐标，本次不画' +
           (coordReason === null
@@ -2315,38 +2467,77 @@ export class AugmentController {
 
     // 3) 画（**整批替换**：没有标签时推 active=false → 清空，绝不残留上一次的字）
     if (geo) {
+      const labelMsgs = [
+        ...screenLabels.map((s) => ({
+          x: s.x,
+          y: s.y,
+          w: s.w,
+          h: s.h,
+          text: s.text,
+          // 辅助文本 = 字母下面那一行「选取率 12.1%」（查不到/为 0 时是空串 → 不画）
+          sub: s.subText,
+          hasData: true,
+          color: s.color,
+          textScale: s.fontScale,
+          // 绘制样式：大号描边字母 + 尖括号 + 选取率行（没有色块底）
+          style: s.style,
+          // 悬停提示框：文案在纯函数里（`vision/label-tip.ts`，含"不是本局选项"
+          // 的口径说明）；取值率与标签同源同格式
+          ...augmentTierLabelTip({
+            tier: s.tier,
+            pickRate: s.pickRate,
+            championName: this.championIdentity.championName,
+            dataDate: this.builds?.meta.dataDate ?? null,
+          }),
+        })),
+        // 属性锻造器：中性徽标（无档位/无选取率）；提示文案也独立（无「选取率 x%」行）。
+        ...screenAnvilLabels.map((s) => ({
+          x: s.x,
+          y: s.y,
+          w: s.w,
+          h: s.h,
+          text: s.text,
+          sub: s.subText,
+          hasData: false,
+          color: s.color,
+          style: s.style,
+          ...statAnvilLabelTip(),
+        })),
+        // 已识别但当前英雄暂无官方档位的常规海克斯：灰蓝中性徽标（无档位/无选取率）。
+        ...screenNeutralLabels.map((s) => ({
+          x: s.x,
+          y: s.y,
+          w: s.w,
+          h: s.h,
+          text: s.text,
+          sub: s.subText,
+          hasData: false,
+          color: s.color,
+          style: s.style,
+          ...neutralHexLabelTip({ name: s.name, reason: s.reason }),
+        })),
+      ];
+      const diagPrefix =
+        [
+          `海克斯强度 ${screenLabels.length} 个`,
+          ...(screenNeutralLabels.length > 0
+            ? [`已识别未评级海克斯 ${screenNeutralLabels.length} 个`]
+            : []),
+          ...(screenAnvilLabels.length > 0
+            ? [`${STAT_ANVIL_LABEL_TEXT} ${screenAnvilLabels.length} 个`]
+            : []),
+        ].join('，') + '：';
       this.deps.labels?.push(
         {
-          active: screenLabels.length > 0,
-          labels: screenLabels.map((s) => ({
-            x: s.x,
-            y: s.y,
-            w: s.w,
-            h: s.h,
-            text: s.text,
-            // 辅助文本 = 字母下面那一行「选取率 12.1%」（查不到/为 0 时是空串 → 不画）
-            sub: s.subText,
-            hasData: true,
-            color: s.color,
-            textScale: s.fontScale,
-            // 绘制样式：大号描边字母 + 尖括号 + 选取率行（没有色块底）
-            style: s.style,
-            // 悬停提示框：文案在纯函数里（`vision/label-tip.ts`，含"不是本局选项"
-            // 的口径说明）；取值率与标签同源同格式
-            ...augmentTierLabelTip({
-              tier: s.tier,
-              pickRate: s.pickRate,
-              championName: this.championIdentity.championName,
-              dataDate: this.builds?.meta.dataDate ?? null,
-            }),
-          })),
-          diag: `海克斯强度 ${screenLabels.length} 个：${perCard.join(' ')}`,
+          active: labelMsgs.length > 0,
+          labels: labelMsgs,
+          diag: diagPrefix + perCard.join(' '),
         },
         geo.display,
       );
       // **隐式清空**（这里没有调 `clear()`，但画布确实被清空了：`active:false`）——
       // 它也必须有一行原因，否则"重随后那张卡认不出 → 标签消失"在日志里是**静默**的。
-      if (screenLabels.length === 0) {
+      if (labelMsgs.length === 0) {
         this.logLine(
           `[augment] ${augmentClearLogLine(
             augmentClearReasonForEmptyLabels(meta.origin),
@@ -2385,13 +2576,26 @@ export class AugmentController {
           name: c.name ?? null,
           tier: verdict?.tier ?? null,
           pickRate: verdict?.pickRate ?? null,
-          // `drawn` = **屏幕上真的画了**：只有进了 `screenLabels` 且本次确实推送了
+          // `drawn` = **屏幕上真的画了**：只有进了 `screenLabels` / `screenAnvilLabels` 且本次确实推送了
           // 标签层（geo 存在）才算。与 `withholdReason === null` 一一对应。
-          drawn: geo !== null && screenLabels.some((s) => s.augmentId === c.augmentId),
+          drawn:
+            geo !== null &&
+            (screenLabels.some((s) => s.augmentId === c.augmentId) ||
+              screenAnvilLabels.some((s) => s.cardIndex === i) ||
+              screenNeutralLabels.some((s) => s.cardIndex === i)),
           // `null` = 本次真的推送了这张卡；否则是没画的机器可读原因（优先级见模块头）。
           withholdReason: verdict?.withholdReason ?? null,
-          rect: labels.find((l) => l.augmentId === c.augmentId)?.rect ?? null,
-          screen: screenLabels.find((s) => s.augmentId === c.augmentId) ?? null,
+          neutralReason: verdict?.neutralReason ?? null,
+          rect:
+            labels.find((l) => l.augmentId === c.augmentId)?.rect ??
+            anvilLabels.find((l) => l.cardIndex === i)?.rect ??
+            neutralLabels.find((l) => l.cardIndex === i)?.rect ??
+            null,
+          screen:
+            screenLabels.find((s) => s.augmentId === c.augmentId) ??
+            screenAnvilLabels.find((s) => s.cardIndex === i) ??
+            screenNeutralLabels.find((s) => s.cardIndex === i) ??
+            null,
         };
       }),
     });
@@ -2428,8 +2632,8 @@ export class AugmentController {
     this.baselineFingerprints = null;
     this.lastFrameFingerprints = null;
     this.watchingSinceMs = 0;
-    // "重认一次"的额度/排队也随面板一起复位（跨面板复用会让新面板的第一张卡没有额度）
-    this.retriedRerollCards.clear();
+    // "稳定帧重认"的额度/排队也随面板一起复位（跨面板复用会让新面板的第一张卡没有额度）
+    this.rerollRetryAttempts.clear();
     this.pendingRerollRetry = [];
     this.lastRerollPreviousBaseline = null;
     this.lastRerollDetectionFingerprints = null;
@@ -2509,27 +2713,74 @@ export class AugmentController {
       threshold: AUGMENT_REROLL_THRESHOLD,
       pollMs: REROLL_POLL_MS,
     });
+    // 旧标签**立即失效**：已确认换新 → 上一颗海克斯的档位/名字绝不能再挂在这张卡上
+    //（哪怕重认还要等一帧）。只清 changed 这几张，其余卡原样保留。
+    for (const index of changed) {
+      const hadLabel =
+        lookupAugmentTier(this.tierTable, this.currentCards[index]?.augmentId ?? null) !== null;
+      if (hadLabel) {
+        this.logLine(
+          `[augment] ${augmentClearLogLine(
+            augmentClearReasonForRefreshedCard(null, null)!,
+            `卡${index + 1}`,
+          )}`,
+        );
+      }
+    }
+    this.currentCards = mergeRefreshedCards(this.currentCards, changed, []);
+    // 新一轮变化：这些卡上一轮的排队/重试计数作废（新一轮重新给额度）。
+    for (const index of changed) this.rerollRetryAttempts.delete(index);
+    this.pendingRerollRetry = this.pendingRerollRetry.filter((i) => !changed.includes(i));
+    // 马上推一次"空标签"让屏幕上的旧档位消失（重认回来后再画新标签）。
+    // drawTierLabels 从 currentCards 出图 → 此刻 changed 那几张 augmentId 已是 null。
+    this.drawTierLabels({
+      origin: 'reroll',
+      tookMs: 0,
+      rep: {
+        ok: true,
+        reason: '重随确认：旧标签立即失效',
+        cards: [],
+        tookMs: 0,
+        origin: 'reroll',
+        refreshed: [...changed],
+        fingerprints: current,
+      },
+    });
     this.requestRecognition(changed);
   }
 
   /**
-   * 把排队中的"刷新后重认一次"发出去（`decideRerollRetry` 的 `retry` 那一半）。
+   * 把排队中的"等稳定帧再认一次"发出去（`stableRerollRetryIndices` 的用法）。
    *
-   * ⚠️ **等到下一帧、且那一帧有可比指纹时才认**：渲染端只在"面板认定 + 卡片数与
-   * 冻结矩形数一致"的帧上报指纹，而翻牌动画的中间帧会报空数组 —— 所以这个条件
-   * 恰好就是"**画面已经稳定**"（与 `rerolledCardIndices` 的 settle 判据同源）。
-   * 代价：最多晚一个采样周期（`REROLL_POLL_MS`，默认 400ms）出标签。
+   * **只有本帧与上一帧结构距离 < 阈值且本帧已成形（非 flat）才发**。这是
+   * 设计上的稳定帧保护：避免刚换新/还在翻牌中的帧被过早重试。尚未用真机逐帧
+   * 证据证明其必要性；"相邻两帧像"也不保证翻牌动画已结束（慢速动画可能连续
+   * 两帧距离 < 阈值），只是比"有指纹就重试"更保守。
+   * 不稳定帧只等、**不消耗额度**；额度按卡计（`rerollRetryAttempts`），最多
+   * `REROLL_RETRY_LIMIT` 次，认出来/新一轮刷新即清零，下一轮仍可恢复。
    */
-  private flushRerollRetry(f: AugmentFrame): void {
+  private flushRerollRetry(
+    f: AugmentFrame,
+    previous: readonly (AugmentCardFingerprint | null)[] | null,
+  ): void {
     if (this.pendingRerollRetry.length === 0) return;
     if (this.tracker.state !== 'open') return;
     const current = f.fingerprints && f.fingerprints.length > 0 ? f.fingerprints : null;
     if (!current) return;
-    const only = [...this.pendingRerollRetry];
-    this.pendingRerollRetry = [];
+    const only = stableRerollRetryIndices({
+      pending: this.pendingRerollRetry,
+      current,
+      previous,
+      threshold: AUGMENT_REROLL_THRESHOLD,
+    });
+    if (only.length === 0) return; // 还没稳定：排队原样保留，下一帧再看
+    this.pendingRerollRetry = this.pendingRerollRetry.filter((i) => !only.includes(i));
+    for (const index of only) {
+      this.rerollRetryAttempts.set(index, (this.rerollRetryAttempts.get(index) ?? 0) + 1);
+    }
     this.logLine(
-      `[augment] ♻ 刷新后第一次没查出强度 → 用稳定帧再认一次（卡${only.map((i) => i + 1).join('/')}；` +
-        '再失败才清那张卡的标签）',
+      `[augment] ♻ 刷新后没查出强度 → 用稳定帧再认一次（卡${only.map((i) => i + 1).join('/')}；` +
+        '不稳定帧不耗额度）',
     );
     this.requestRecognition(only);
   }

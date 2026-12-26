@@ -33,9 +33,11 @@ import { join } from 'node:path';
 
 import {
   buildNameLexicon,
+  isStatAnvilName,
   parsePpOcrDict,
   prepareNeuralName,
   resolveNeuralName,
+  type AugmentNameKind,
   type AugmentNameMatch,
   type GrayNameBand,
   type NameLexicon,
@@ -195,8 +197,16 @@ export interface NeuralOcrOptions {
    * `<nativeModuleDir>/node_modules/onnxruntime-common/`。
    */
   readonly nativeModuleDir: string;
-  /** 已知名字（来自 `dataset.hextechs`，闭集解码用）。 */
-  readonly names: readonly { readonly augmentId: number; readonly name: string }[];
+  /**
+   * 已知名字（闭集解码用）：`dataset.hextechs` 的海克斯（正数 id）+ 属性锻造器
+   * 实拍白名单（`augmentId:null, kind:'stat-anvil'`，来自 `STAT_ANVIL_LEXICON_NAMES`，
+   * **不写进 dataset**）。两类共用同一套 CTC 打分与阈值。
+   */
+  readonly names: readonly {
+    readonly augmentId: number | null;
+    readonly name: string;
+    readonly kind?: AugmentNameKind;
+  }[];
   /** ORT execution providers，默认 `['cpu']`；可传 `['dml','cpu']`。 */
   readonly executionProviders?: readonly string[];
   /** 单次 `recognize()` 的默认超时（毫秒，含懒加载初始化与全部名字带）；默认 5000。 */
@@ -381,11 +391,15 @@ function readPrediction(result: unknown, outputName: string): CheckedPrediction 
 
 function assertValidAdapterMatch(match: AugmentNameMatch | null): AugmentNameMatch | null {
   if (match === null) return null;
+  const statAnvil = match.kind === 'stat-anvil';
   if (
     typeof match !== 'object' ||
-    typeof match.augmentId !== 'number' ||
-    !Number.isSafeInteger(match.augmentId) ||
-    match.augmentId <= 0 ||
+    (statAnvil
+      ? match.augmentId !== null || !isStatAnvilName(match.name)
+      : match.kind !== undefined ||
+        typeof match.augmentId !== 'number' ||
+        !Number.isSafeInteger(match.augmentId) ||
+        match.augmentId <= 0) ||
     typeof match.name !== 'string' ||
     match.name.trim().length === 0 ||
     match.name.length > MAX_MATCH_NAME_CHARS ||
@@ -402,8 +416,25 @@ function assertValidAdapterMatch(match: AugmentNameMatch | null): AugmentNameMat
 function normalizeMatch(value: unknown): AugmentNameMatch | null | undefined {
   if (value === null) return null;
   if (typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const item = value as { augmentId?: unknown; name?: unknown; score?: unknown; margin?: unknown };
-  if (typeof item.augmentId !== 'number' || !Number.isSafeInteger(item.augmentId) || item.augmentId <= 0) {
+  const item = value as {
+    augmentId?: unknown;
+    name?: unknown;
+    score?: unknown;
+    margin?: unknown;
+    kind?: unknown;
+  };
+  const statAnvil = item.kind === 'stat-anvil';
+  if (statAnvil) {
+    // 属性锻造器：id 必须显式为 null，名字必须在实拍白名单里（防伪造/防乱码）。
+    if (item.augmentId !== null || typeof item.name !== 'string' || !isStatAnvilName(item.name)) {
+      return undefined;
+    }
+  } else if (
+    item.kind !== undefined ||
+    typeof item.augmentId !== 'number' ||
+    !Number.isSafeInteger(item.augmentId) ||
+    item.augmentId <= 0
+  ) {
     return undefined;
   }
   if (
@@ -415,12 +446,19 @@ function normalizeMatch(value: unknown): AugmentNameMatch | null | undefined {
   }
   if (typeof item.score !== 'number' || !Number.isFinite(item.score)) return undefined;
   if (typeof item.margin !== 'number' || !Number.isFinite(item.margin)) return undefined;
-  return { augmentId: item.augmentId, name: item.name, score: item.score, margin: item.margin };
+  return {
+    augmentId: statAnvil ? null : (item.augmentId as number),
+    name: item.name,
+    score: item.score,
+    margin: item.margin,
+    ...(statAnvil ? { kind: 'stat-anvil' as const } : {}),
+  };
 }
 
 /**
  * IPC 回传结果校验：必须与名字带数量一一对应，元素只能是 null 或合法 match
- * （正整数 augmentId、非空有界名字、有限 score/margin）。
+ * （常规海克斯：正整数 augmentId；属性锻造器：`kind:'stat-anvil'` + `augmentId:null` +
+ * 实拍白名单名字。两者都要求非空有界名字、有限 score/margin）。
  */
 export function validateNeuralMatches(
   value: unknown,

@@ -181,6 +181,8 @@ async function loadTemplates(): Promise<PreparedTemplate[]> {
           // 都走 normalizeGray 统一管线（逆变换 + 再标准化 ≈ 恒等，
           // 序列化舍入 < 1e-4，对相关性排序无影响）
           gray: denormalize(t.norm, t.size),
+          name: t.name,
+          alias: t.alias,
         }));
       console.log(`[debug] 模板包 ${pack.count} 个 (${pack.size}×${pack.size}) ← ${path}`);
       return prepareTemplates(portraits);

@@ -25,9 +25,10 @@ import type {
   RankingSnapshot,
   StaticProvider,
 } from '@hexbox/core';
-import { decodePack, encodePack, type TemplatePack } from '@hexbox/vision';
+import { decodePack, encodePack, type NameEntry, type TemplatePack } from '@hexbox/vision';
 
 import {
+  carryNames,
   championIdKey,
   datasetHasContent,
   decideTemplatesRebuild,
@@ -40,6 +41,7 @@ import {
   collectionShrank,
   computeJoinCoverage,
   fileSyncStore,
+  repairTemplateNames,
   runDataSync,
   syncExitCode,
   templatesRequiredCount,
@@ -198,6 +200,17 @@ function packOf(ids: readonly number[], withNames = false): TemplatePack {
         }
       : {}),
   };
+}
+
+/** 随包名字指纹资源：bits 是 canonical base64（4×2 位图 → 1 字节）。 */
+function bundledNamesOf(ids: readonly number[]): readonly NameEntry[] {
+  return ids.map((championId) => ({
+    championId,
+    name: `随包${championId}`,
+    width: 4,
+    height: 2,
+    bits: 'qg==',
+  }));
 }
 
 /* ------------------------------------------------------------------ */
@@ -599,6 +612,250 @@ test('runDataSync：英雄集合变化 → 重建模板，并把旧包的名字�
   const written = decodePack(files.get('templates') as string);
   assert.equal(written.count, 2);
   assert.equal(written.names?.length, 1, '旧包的名字指纹不许丢');
+});
+
+test('runDataSync：全新空 data 目录 + 随包名字指纹 → 首轮同步后 names 非空且位图可用', async () => {
+  let built = 0;
+  const bundled = bundledNamesOf([1, 2]);
+  const { store, writes, files } = memoryStore();
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    staticProviders: [
+      staticProvider('cdragon', async () =>
+        ds('cdragon', {
+          champions: [champion(1), champion(2)],
+          augments: [{} as never],
+          items: [{} as never],
+        }),
+      ),
+    ],
+    rankingProviders: [
+      rankingProvider('tencent', async () => snapshot('20261005', { heroes: [{} as never] })),
+    ],
+    fetchDetails: async (ids) => ids.map((id) => detail(id)),
+    buildTemplates: async () => {
+      built++;
+      return packOf([1, 2]);
+    },
+    encodeTemplates: (pack) => encodePack(pack),
+    bundledNameFingerprints: bundled,
+    now: () => NOW,
+  });
+
+  assert.equal(report.ok, true);
+  assert.equal(built, 1, '无旧模板包 → 首轮必须构建');
+  assert.deepEqual(report.wrote, ['dataset', 'rankings', 'builds', 'templates']);
+  assert.deepEqual(writes, ['dataset', 'rankings', 'builds', 'templates']);
+  const written = decodePack(files.get('templates') as string);
+  assert.equal(written.count, 2);
+  assert.deepEqual(written.names, bundled, '新包不能是 0 个名字指纹');
+  for (const name of written.names ?? []) {
+    assert.equal(
+      Buffer.from(name.bits, 'base64').length,
+      Math.ceil((name.width * name.height) / 8),
+      `名字指纹 ${name.championId} 的位图长度必须可用于 OCR`,
+    );
+  }
+});
+
+test('runDataSync：重建模板时旧包 names 优先于随包资源', async () => {
+  const { store, files } = memoryStore({
+    dataset: ds('old', { champions: [champion(1)] }),
+    templates: encodePack(packOf([1], true)),
+  });
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    staticProviders: [
+      staticProvider('cdragon', async () =>
+        ds('cdragon', { champions: [champion(1), champion(2)] }),
+      ),
+    ],
+    rankingProviders: [],
+    fetchDetails: async (ids) => ids.map((id) => detail(id)),
+    buildTemplates: async (champions) => packOf(champions.map((c) => c.id)),
+    encodeTemplates: (pack) => encodePack(pack),
+    bundledNameFingerprints: bundledNamesOf([1, 2]),
+  });
+
+  assert.equal(report.templatesRebuilt, true);
+  const written = decodePack(files.get('templates') as string);
+  assert.equal(written.names?.length, 1, '旧包已有 names → 不被随包资源替换/合并');
+  assert.equal(written.names?.[0]?.name, '英雄1');
+});
+
+test('runDataSync：英雄集合未变 + 旧包缺 names → 只补 names，不重拉模板', async () => {
+  let built = 0;
+  const progress: SyncProgress[] = [];
+  const oldPack = packOf([1]); // 无 names
+  const { store, writes, files } = memoryStore({
+    dataset: ds('old', { champions: [champion(1)] }),
+    templates: encodePack(oldPack),
+  });
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    staticProviders: [
+      staticProvider('cdragon', async () => ds('cdragon', { champions: [champion(1)] })),
+    ],
+    rankingProviders: [],
+    fetchDetails: async (ids) => ids.map((id) => detail(id)),
+    buildTemplates: async () => {
+      built++;
+      return packOf([1]);
+    },
+    encodeTemplates: (pack) => encodePack(pack),
+    bundledNameFingerprints: bundledNamesOf([1]),
+    onProgress: (p) => progress.push(p),
+  });
+
+  assert.equal(built, 0, '集合未变 → 不得重拉/重建模板');
+  assert.equal(report.templatesRebuilt, false);
+  assert.equal(writes.includes('templates'), true, '只补写 names 的模板包');
+  assert.equal(report.wrote.includes('templates'), true);
+  assert.equal(
+    report.skipped.some((s) => s.stage === 'templates'),
+    false,
+    '已补写就不应再报 skipped templates',
+  );
+  assert.equal(report.counts.templates, 1);
+  assert.ok(
+    progress.some(
+      (p) => p.stage === 'templates' && p.ok === true && /补齐名字指纹 1 个/.test(p.message ?? ''),
+    ),
+    '进度里要明确是“补齐名字指纹”而不是重建模板',
+  );
+  const written = decodePack(files.get('templates') as string);
+  assert.deepEqual(written.templates, oldPack.templates, '旧模板本体必须原样保留');
+  assert.equal(written.createdAt, oldPack.createdAt);
+  assert.deepEqual(written.names, bundledNamesOf([1]));
+});
+
+test('runDataSync：旧包已有 names → 有随包资源也不改写模板包', async () => {
+  const { store, writes, files } = memoryStore({
+    dataset: ds('old', { champions: [champion(1)] }),
+    templates: encodePack(packOf([1], true)),
+  });
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    staticProviders: [
+      staticProvider('cdragon', async () => ds('cdragon', { champions: [champion(1)] })),
+    ],
+    rankingProviders: [],
+    fetchDetails: async (ids) => ids.map((id) => detail(id)),
+    buildTemplates: async () => packOf([1]),
+    bundledNameFingerprints: bundledNamesOf([1]),
+  });
+
+  assert.equal(report.templatesRebuilt, false);
+  assert.equal(writes.includes('templates'), false);
+  assert.ok(report.skipped.some((s) => s.stage === 'templates'));
+  const stored = decodePack(files.get('templates') as string);
+  assert.equal(stored.names?.[0]?.name, '英雄1', '不得用随包资源覆盖旧 names');
+});
+
+test('runDataSync：没有随包资源且旧包缺 names → 明确 skipped、不崩溃', async () => {
+  const { store, writes, files } = memoryStore({
+    dataset: ds('old', { champions: [champion(1)] }),
+    templates: encodePack(packOf([1])),
+  });
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store,
+    staticProviders: [
+      staticProvider('cdragon', async () => ds('cdragon', { champions: [champion(1)] })),
+    ],
+    rankingProviders: [],
+    fetchDetails: async (ids) => ids.map((id) => detail(id)),
+    buildTemplates: async () => packOf([1]),
+  });
+
+  assert.equal(report.templatesRebuilt, false);
+  assert.equal(writes.includes('templates'), false);
+  assert.ok(report.skipped.some((s) => s.stage === 'templates'));
+  assert.equal(
+    report.failures.some((f) => f.stage === 'templates'),
+    false,
+    '没有资源只是跳过，不是失败',
+  );
+  assert.deepEqual(decodePack(files.get('templates') as string).names, []);
+});
+
+test('runDataSync：补写 names 失败 → 记录失败、不阻断其它阶段、不覆盖旧包', async () => {
+  const oldPack = packOf([1]);
+  const { store, files } = memoryStore({
+    dataset: ds('old', { champions: [champion(1)] }),
+    templates: encodePack(oldPack),
+  });
+  let built = 0;
+  let templateWrites = 0;
+  const failingStore: SyncStore = {
+    ...store,
+    writeTemplates: async () => {
+      templateWrites++;
+      throw new Error('磁盘已满');
+    },
+  };
+  const report = await runDataSync({
+    storeRoot: 'memory',
+    store: failingStore,
+    staticProviders: [
+      staticProvider('cdragon', async () =>
+        ds('cdragon', {
+          champions: [champion(1)],
+          augments: [{} as never],
+          items: [{} as never],
+        }),
+      ),
+    ],
+    rankingProviders: [
+      rankingProvider('tencent', async () => snapshot('20261005', { heroes: [{} as never] })),
+    ],
+    fetchDetails: async (ids) => ids.map((id) => detail(id)),
+    buildTemplates: async () => {
+      built++;
+      return packOf([1]);
+    },
+    encodeTemplates: (pack) => encodePack(pack),
+    bundledNameFingerprints: bundledNamesOf([1]),
+    now: () => NOW,
+  });
+
+  assert.equal(built, 0);
+  assert.equal(templateWrites, 1);
+  assert.equal(report.ok, true, '其它阶段写入成功 → 既有报告语义仍为 ok，模板失败在 failures 里可见');
+  assert.ok(report.failures.some((f) => f.stage === 'templates' && /补齐名字指纹失败：磁盘已满/.test(f.message)));
+  assert.ok(report.skipped.some((s) => s.stage === 'templates'));
+  assert.deepEqual(report.wrote, ['dataset', 'rankings', 'builds'], '模板补写失败不阻断其它阶段');
+  assert.deepEqual(decodePack(files.get('templates') as string).names, [], '旧模板包未被破坏');
+});
+
+test('carryNames / repairTemplateNames：坏旧包回退随包资源；旧 names 优先；空资源不补', () => {
+  const bundled = bundledNamesOf([1]);
+  const freshNoNames = packOf([1]);
+  const oldWithNames = encodePack(packOf([1], true));
+
+  assert.deepEqual(carryNames(freshNoNames, null, bundled).names, bundled);
+  assert.deepEqual(carryNames(freshNoNames, 'not-a-gzip', bundled).names, bundled);
+  assert.equal(carryNames(freshNoNames, oldWithNames, bundled).names?.[0]?.name, '英雄1');
+  // 新包自带 names 优先级最高（即使旧包/随包资源都不同）
+  assert.equal(
+    carryNames({ ...freshNoNames, names: bundledNamesOf([2]) }, oldWithNames, bundled).names?.[0]
+      ?.championId,
+    2,
+  );
+
+  assert.equal(repairTemplateNames(oldWithNames, bundled), null);
+  assert.equal(repairTemplateNames('not-a-gzip', bundled), null);
+  assert.equal(repairTemplateNames(encodePack(freshNoNames), []), null);
+
+  const repaired = repairTemplateNames(encodePack(freshNoNames), bundled);
+  assert.ok(repaired);
+  assert.deepEqual(repaired.pack.names, bundled);
+  assert.deepEqual(decodePack(repaired.encoded).templates, freshNoNames.templates);
+  assert.deepEqual(decodePack(repaired.encoded).names, bundled);
 });
 
 test('runDataSync：取消 → 一个文件都不写，报告 aborted', async () => {

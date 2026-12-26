@@ -482,13 +482,14 @@ import {
   detectCredentialsDetailed,
   type LcuCredentials,
 } from '@hexbox/lcu';
-import { readBuilds, readDataset, readRankings, readTemplates } from '@hexbox/data-store';
+import { readBuilds, readDataset, readRankings } from '@hexbox/data-store';
 import {
-  base64ToBits,
-  decodePack,
+  bundledNameFingerprintCandidates,
+  loadBundledNameFingerprints,
+  type NameFingerprintLoad,
+} from '@hexbox/data-cli';
+import {
   decideVisible,
-  denormalizeToGray,
-  prepareTemplates,
   sameVisibleState,
   augmentChainTransition,
   augmentStartIsStale,
@@ -529,6 +530,7 @@ import {
   type GrayNameBand,
   type PreparedTemplate,
   type VisibleState,
+  STAT_ANVIL_LEXICON_NAMES,
 } from '@hexbox/vision';
 import {
   canonicalChampionId,
@@ -570,6 +572,7 @@ import {
 } from './tray.ts';
 import { createUpdateFlow, type UpdateFlow } from './update-flow.ts';
 import { createDataUpdateFlow, type DataUpdateFlow } from './data-update-flow.ts';
+import { loadNameLibrarySnapshot } from './name-library.ts';
 import { dataCheckStatePath, documentsDataDir, packagedDataDir, packagedLogFile } from './user-paths.ts';
 
 // ---------------------------------------------------------------------------
@@ -662,8 +665,13 @@ async function recognizeAugmentNames(
   if (mode === '0' || mode === 'off' || mode === 'false' || mode === 'template') {
     throw new Error('神经网络 OCR 已由 HEXBOX_OCR 关闭');
   }
-  const names = (dataset?.hextechs ?? []).map((h) => ({ augmentId: h.id, name: h.name }));
-  if (names.length === 0) throw new Error('数据未就绪（dataset.hextechs 为空）');
+  // 闭集 = 海克斯 239 条 ∪ 实拍的 9 个属性锻造器名字。锻造器只在识别词表里，
+  // 没有伪 augmentId，也不写入 dataset / 强度表 / 排名。
+  // ⚠️ 数据就绪判断只看海克斯图鉴：不能因为白名单恒有 9 条，就在 dataset 为空时
+  // 把只认锻造器的半残词表初始化出来（那会让所有正常海克斯都识别失败）。
+  const hextechNames = (dataset?.hextechs ?? []).map((h) => ({ augmentId: h.id, name: h.name }));
+  if (hextechNames.length === 0) throw new Error('数据未就绪（dataset.hextechs 为空）');
+  const names = [...hextechNames, ...STAT_ANVIL_LEXICON_NAMES];
   if (neuralOcr === null) {
     const nativeDir = nativeRuntimeDir();
     neuralOcr = createNeuralAugmentOcr({
@@ -861,6 +869,8 @@ const POLL_MS = 2000;
  *    导致"覆盖层永远暂无数据"；也不能只靠 cwd（双击跑时可能是 System32）。
  */
 let cachedLocation: DataLocation | null = null;
+/** 「缺名字指纹」告警只打一次（同步前后会多次 loadNameLibrary，别刷屏）。 */
+let warnedMissingNameFingerprints = false;
 
 /** 开发版：向上遍历找仓库根的 `data/dataset.json`（打包版不参与）。 */
 function findDevRepoDataDir(): { dir: string | null; tried: string[] } {
@@ -932,6 +942,24 @@ function resolveDataDir(): string {
  */
 function dataUpdateTargetDir(): string {
   return dataLocation().writeDir;
+}
+
+/**
+ * 随包/仓库的 OCR 名字指纹资源（`name-fingerprints.json`，不是统计 data）。
+ *
+ * 这是头像模板包没有 `names` 时的回退来源（旧版全新安装 + 应用内同步的产物就是
+ * 这样）：打包后只认 `resources/data/name-fingerprints.json`（安装包自带，只读）；
+ * 开发时依次找仓库 data/、当前数据目录、resources。所有路径都由纯函数候选表给出。
+ */
+async function loadNameFingerprintResource(): Promise<NameFingerprintLoad> {
+  const dev = app.isPackaged ? null : findDevRepoDataDir();
+  const candidates = bundledNameFingerprintCandidates({
+    isPackaged: app.isPackaged,
+    resourcesDataDir: join(process.resourcesPath, 'data'),
+    repoDataDir: dev?.dir ?? null,
+    currentDataDir: app.isPackaged ? null : resolveDataDir(),
+  });
+  return loadBundledNameFingerprints(candidates);
 }
 
 /**
@@ -1859,6 +1887,11 @@ app.whenReady().then(() => {
         noLink: true,
       });
     },
+    // 名字指纹资源随包；同步时作为「旧模板包也没有 names」的兜底，写回模板包。
+    loadBundledNameFingerprints: async () => {
+      const loaded = await loadNameFingerprintResource();
+      return loaded.found ? loaded.names : null;
+    },
   });
 
   // ── 托盘：常驻覆盖层**唯一**的交互入口（本体没有可见窗口）──────────────
@@ -1964,37 +1997,33 @@ async function loadNameLibrary(): Promise<void> {
   try {
     // 与 loadDataset 共用同一份路径解析 —— 两处各算一次正是"读错目录"的温床
     const dataDir = resolveDataDir();
-    const encoded = await readTemplates(dataDir);
-    if (!encoded) {
+    const snapshot = await loadNameLibrarySnapshot(dataDir, loadNameFingerprintResource);
+    if (!snapshot) {
       console.warn(`[hexbox] 无模板包 (${dataDir})，请运行 pnpm templates —— 覆盖层将无法识别英雄`);
       return;
     }
-    const pack = decodePack(encoded);
-    nameLibrary = (pack.names ?? []).map((n) => ({
-      championId: n.championId,
-      name: n.name,
-      width: n.width,
-      height: n.height,
-      bits: base64ToBits(n.bits, n.width * n.height),
-    }));
-    // ⚠️ 曾经这里过滤掉所有 60000+ 的模板，理由是"变体 ID、join 不到数据"。
-    // 真机核实后是**错的**：模板包 245 条里有 **72 条是同一英雄的变体条目**
-    // （60001 = `Jade_Annie` 黑暗之女、60002 = `Jade_Olaf` 狂战士…，第二套 ID），
-    // 它们与真实英雄**共用同一个名字**，过滤一次就会让这 72 条模板永远匹配不到
-    // （第二阶段顶栏识别不出）。同一位英雄的两套编号问题应该在 **ID 归一化**
-    // （core/canonicalChampionId）里解决，而不是丢模板。
-    const realPortraits = pack.templates.filter((t) => t.championId > 0);
-    const skipped = pack.templates.length - realPortraits.length;
-    portraits = prepareTemplates(
-      realPortraits.map((t) => ({
-        championId: t.championId,
-        size: t.size,
-        gray: denormalizeToGray(t.norm, t.size),
-      })),
-    );
+    if (snapshot.namesSource === 'bundled') {
+      // 旧模板包没有 names（旧版全新安装时应用内同步没有旧包可继承）：
+      // 不要求用户先成功同步一次，直接用随包/仓库的只读资源，离线也能识别。
+      console.log(
+        `[hexbox] 模板包没有名字指纹 → 本次用随包 OCR 资源 ${snapshot.names.length} 个 ← ${snapshot.bundledPath}` +
+          '（下次同步会写回模板包）',
+      );
+    } else if (snapshot.namesSource === 'none' && !warnedMissingNameFingerprints) {
+      warnedMissingNameFingerprints = true;
+      console.warn(
+        '[hexbox] ⚠ 名字指纹库为空：模板包没有 names，随包资源也不可用（试过：' +
+          snapshot.bundledTried.map((t) => `${t.path}（${t.error}）`).join('；') +
+          '）→ 第一阶段选人 OCR 会因「名字库为空」全部拒绝。' +
+          '请确认安装目录 resources\\data\\name-fingerprints.json 存在，或运行 pnpm templates 重新生成模板包',
+      );
+    }
+    // 拷贝到可变全局（snapshot 的数组是 readonly）。
+    nameLibrary = [...snapshot.nameLibrary];
+    portraits = [...snapshot.portraits];
     console.log(
       `[hexbox] 名字指纹 ${nameLibrary.length} 个 / 头像模板 ${portraits.length} 个已加载` +
-        (skipped > 0 ? `（跳过 ${skipped} 个非法 ID）` : ''),
+        (snapshot.skipped > 0 ? `（跳过 ${snapshot.skipped} 个非法 ID）` : ''),
     );
   } catch (e) {
     console.warn('[hexbox] 名字指纹加载失败:', e instanceof Error ? e.message : e);

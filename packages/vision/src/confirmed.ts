@@ -28,7 +28,15 @@
 
 import type { Bitmap, Rect } from './types.ts';
 import type { PreparedTemplate } from './match.ts';
-import { extractGray, extractGrayRaw, extractRgb, normalizeGray, similarity } from './match.ts';
+import {
+  extractGray,
+  extractGrayRaw,
+  extractRgb,
+  normalizeGray,
+  runnerUpFromOtherGroup,
+  scoreTemplates,
+  similarity,
+} from './match.ts';
 
 /* ------------------------------------------------------------------ */
 /* 顶栏几何（归一化,真机实测）                                           */
@@ -299,11 +307,11 @@ export function detectTopBarCandidates(
     const gray = extractGray(bmp, rect, 24);
     if (!gray) continue;
     const q = normalizeGray(gray);
-    const scored = templates
-      .map((t) => ({ championId: t.championId, score: similarity(q, t.norm) }))
-      .sort((a, b) => b.score - a.score);
+    // 区分度只与「其他英雄」比：同英雄的基础 / 变体 ID 模板同分不算竞争
+    // （2026-12-25 模板包有 8 对同分模板，见 match.ts groupKeyOf）。
+    const scored = scoreTemplates(q, templates);
     const first = scored[0];
-    const second = scored[1];
+    const second = runnerUpFromOtherGroup(scored);
     if (!first || first.score < minScore) continue;
     if (second && first.score - second.score < minMargin) continue;
     out.push({ slotIndex: k, rect, championId: first.championId, score: first.score });
@@ -411,11 +419,9 @@ export function identifyConfirmedChampion(
     const gray = extractGray(bmp, inner, 24);
     if (!gray) continue;
     const q = normalizeGray(gray);
-    const scored = templates
-      .map((t) => ({ championId: t.championId, score: similarity(q, t.norm) }))
-      .sort((a, b) => b.score - a.score);
+    const scored = scoreTemplates(q, templates);
     const first = scored[0];
-    const second = scored[1];
+    const second = runnerUpFromOtherGroup(scored);
     if (!first || first.score < 0.85) continue;
     if (second && first.score - second.score < 0.1) continue;
     return { championId: first.championId, score: first.score, slot: slot.id };

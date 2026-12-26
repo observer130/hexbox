@@ -36,6 +36,7 @@ import {
   decideRerollRetry,
   releaseRerollRetryBudget,
   shouldAdoptReportedBaseline,
+  stableRerollRetryIndices,
 } from './augment-reroll-retry.ts';
 import {
   fingerprintDistance,
@@ -166,5 +167,65 @@ test('shouldAdoptReportedBaseline：缺数据时按老行为采信（绝不因�
   assert.equal(
     shouldAdoptReportedBaseline({ previous: [fp(PATTERN_A)], detection: fresh, reported: undefined }),
     false,
+  );
+});
+
+/* ------------------------------------------------------------------ */
+/* 稳定帧重试（设计上的保护）：相邻两帧基本一致才发重试；未用真机逐帧证据证明必要性 */
+/* ------------------------------------------------------------------ */
+
+test('stableRerollRetryIndices：本帧≈上一帧（结构距离 < 阈值）才放行', () => {
+  const stable = [fp(PATTERN_B), fp(PATTERN_A)];
+  const unstable = [fp(PATTERN_A), fp(PATTERN_A)];
+  assert.deepEqual(
+    stableRerollRetryIndices({ pending: [0, 1], current: stable, previous: stable }),
+    [0, 1],
+    '稳定帧才重试；未变化的卡也在 pending 里时照常放行',
+  );
+  assert.deepEqual(
+    stableRerollRetryIndices({ pending: [0, 1], current: unstable, previous: stable }),
+    [1],
+    '卡 0 的指纹还在两帧之间跳 → 等，不重试（也不消耗额度）',
+  );
+  assert.deepEqual(
+    stableRerollRetryIndices({ pending: [0, 1], current: unstable, previous: unstable }),
+    [0, 1],
+  );
+});
+
+test('stableRerollRetryIndices：缺上一帧/本帧 flat/越界/重复 → 一律不放行', () => {
+  const a = fp(PATTERN_A);
+  const b = fp(PATTERN_B);
+  assert.deepEqual(stableRerollRetryIndices({ pending: [0], current: [b], previous: null }), []);
+  assert.deepEqual(stableRerollRetryIndices({ pending: [0], current: null, previous: [b] }), []);
+  assert.deepEqual(stableRerollRetryIndices({ pending: [0], current: [], previous: [b] }), []);
+  assert.deepEqual(stableRerollRetryIndices({ pending: [0], current: [b], previous: [] }), []);
+  assert.deepEqual(stableRerollRetryIndices({ pending: [2], current: [b], previous: [b] }), []);
+  assert.deepEqual(stableRerollRetryIndices({ pending: [0], current: [null], previous: [null] }), []);
+  // 空白帧（flat：std < minStd）画面未成形，不能当稳定信号。
+  assert.deepEqual(
+    stableRerollRetryIndices({ pending: [0], current: [fp(PATTERN_A)], previous: [fp(PATTERN_A)], minStd: 50 }),
+    [],
+  );
+  // 重复与坏数据不放大、不崩。
+  assert.deepEqual(
+    stableRerollRetryIndices({ pending: [1, 1, -1, 1.5, 0], current: [b, a], previous: [b, a] }),
+    [0, 1],
+  );
+});
+
+test('stableRerollRetryIndices：字面量阈值边界 —— 等于阈值不算稳定（与 rerolledCardIndices 同源）', () => {
+  const a = fp(PATTERN_A);
+  const b = fp(PATTERN_B);
+  const d = fingerprintDistance(a, b);
+  assert.ok(d > 0);
+  assert.deepEqual(
+    stableRerollRetryIndices({ pending: [0], current: [b], previous: [a], threshold: d }),
+    [],
+    '距离 == 阈值 → 不放行（判据是严格小于）',
+  );
+  assert.deepEqual(
+    stableRerollRetryIndices({ pending: [0], current: [b], previous: [a], threshold: d + 1e-6 }),
+    [0],
   );
 });

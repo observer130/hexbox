@@ -2155,7 +2155,10 @@ node --experimental-strip-types scripts/replay-session.mts debug/sessions/202611
 ### 1. 逐卡「不画」的机器可读原因 `withholdReason`
 
 纯函数 `augmentWithholdReason()`（`packages/vision/src/augment-withhold-reason.ts`）按**短路顺序**
-返回一个原因码或 `null`（`null` = 这张卡真的进了屏幕推送）：
+返回一个原因码或 `null`。下表是**该纯函数的原始口径**；自 §二十一 的常规海克斯中性标签起，
+控制器最终判定改走 `resolveAugmentLabel()`（同一个纯函数模块）：表中 `tier-table-empty` /
+`augment-not-in-table` 在"已识别常规海克斯"时改画中性徽标（`withholdReason` 归 `null`、
+`neutralReason` 记原因码），不再必然等于不画；其余路径的语义不变：
 
 | 顺序 | 原因码 | 含义 | 旧日志里对应的形态 |
 |---|---|---|---|
@@ -2166,21 +2169,26 @@ node --experimental-strip-types scripts/replay-session.mts debug/sessions/202611
 | 5 | `coordinates-unavailable` | 本次报告与记忆里都没有有效帧尺寸（宽/高 > 0），或（防御性）采集几何未就绪 | 只有一条 ⚠"识别报告没带帧尺寸…本次不画"，快照里仍是 `drawn: true` |
 | — | `null` | 以上都不是 → **真的推送到屏幕** | `标签：卡N → S（选取率 …）` |
 
-互斥且穷尽：前 4 种 = "没有可画内容"，第 5 种 = "有内容但算不出屏幕坐标"，每条都有真实路径可达。
+互斥且穷尽：前 4 种 = 纯函数口径下没有可画强度档位/属性锻造器标签，第 5 种 = "有内容但算不出
+屏幕坐标"，每条都有真实路径可达。
 第 5 种只设**一个**码（不把"缺帧尺寸"与"缺几何"拆成两类）：控制器在 `start()` 里必定先成功拿到
 采集几何才会创建采集流/接受任何识别报告（`geo` 在报告可达期间恒非 `null`，且 `resolveGeometry`
 的类型也不含 `null`），所以"缺几何"没有独立的真实路径；真实可达的是"报告没带 `width/height`、
 记忆里也没有上一次有效尺寸"（`RecognizedReport.width/height` 是可选字段，旧渲染端或部分回传就会缺，
 `reportFrameSize()` 为 `null`）。`geometryReady: false` 只是纯函数里的防御性合取，与缺帧尺寸同归
-`coordinates-unavailable`，保证"返回非 `null` ⇔ 没推这张卡"的不变式。
+`coordinates-unavailable`。该纯函数自身仍保持"返回非 `null` ⇔ 纯函数口径下没有可画标签"的不变式；
+控制器最终是否推送以 `resolveAugmentLabel()` 的 `withholdReason` 为准。
 接入点全部在 `AugmentController.drawTierLabels()` 的同一组事实（`currentCards` / `tierTable.size` /
 `championId` / `reportFrameSize(rep, lastFrameSize)` / `geo`）上：
 
 - **日志**：有内容时不变；不画时打 `[augment] 标签：卡N → 不画（<人读短语>）[<reason>]`（第 5 种再注明
-  `（档位 S 已查出，缺屏幕坐标）`）；`perCard`/`diag` 只在 `withholdReason === null` 时写档位字母；
-- **快照 / `report.json`**：`labels.events[].items[]` 新增 `withholdReason: string | null`（旧产物没有该字段）；
-- **`drawn` 语义收紧**：`drawn === true` ⇔ `withholdReason === null` ⇔ 这张卡进了 `screenLabels` 且本次确实
-  调用了 `labels.push`。旧代码 `drawn` 只看"在 `labels[]` 里有条目"，几何未就绪时也会是 `true`
+  `（档位 S 已查出，缺屏幕坐标）`）；`perCard`/`diag` 只在 `withholdReason === null` 时写实际标签文字
+  （档位字母 / 属性锻造器 / 已识别海克斯中性徽标）；
+- **快照 / `report.json`**：`labels.events[].items[]` 新增 `withholdReason: string | null`（旧产物没有该字段），
+  §二十一 起再增 `neutralReason: 'tier-table-empty' | 'augment-not-in-table' | null`；
+- **`drawn` 语义收紧**：`drawn === true` ⇔ `withholdReason === null` ⇔ 这张卡进了 `screenLabels` /
+  `screenAnvilLabels` / `screenNeutralLabels` 之一且本次确实调用了 `labels.push`。旧代码 `drawn` 只看
+  "在 `labels[]` 里有条目"，几何未就绪时也会是 `true`
   （屏幕上一个字都没有）—— 这正是本批要消灭的假绿。`debug-augment.ts` 的终端小结与 notes 已同步改。
 
 ### 2. 识别报告的弃权门控（迟到 / 无主 / 已关 / 已停）
@@ -2259,3 +2267,127 @@ node --experimental-strip-types scripts/replay-session.mts debug/sessions/202611
   一连串迟到报告被逐条弃权并在账本留痕，绝不互相顶替、不会把旧面板的 `currentCards` 写进新面板。
 - **零取帧**：`api` 模式常态仍零帧（`apiTick` 只在死/升级窗口开截屏；关后探针仍默认关）；本次只修
   `apiFallback` 后"退回却零帧"的死角，未放松 `apiCaptureInterval`、`trigger` 或任何采样阈值。
+
+## 二十、2026-12-26 真机日志修复批次（选人两阶段 + 局内重随 + 属性锻造器）
+
+> 依据：用户最新 `overlay.log`（v0.4.1，2026-11-28 数据）与已有真机录制/帧。四类问题分开处理，不把
+> "官方数据没有该英雄的档位 → 合法不画"混同为识别失败。
+
+### 1. 选人第一阶段全无标签：名字指纹库为空
+
+- 现象：v0.4.1 启动日志 `名字指纹 0 个 / 头像模板 261 个已加载`，第一阶段每批候选都因
+  `名字库为空` 被拒，几何本身正常。
+- 根因：全新的用户数据目录没有 `name-fingerprints.json`；应用内同步只写 `templates.json`（旧安装的
+  模板包也无 `names`），拿不到构建期的英雄名字指纹，升级/新装没有可继承来源。
+- 修复（`92fa8af`，并入 `4f2ffb4`）：把约 96 KB 的 `name-fingerprints.json` 作为只读 OCR 资源随包
+  （`extraResources`），并走 `loadNameLibrarySnapshot`：模板包快照 → 随包/仓库资源回退。同步重建的
+  名字优先级是 **新包 → 旧包 names → 随包资源**（旧 names 永不被覆盖）；已有安装英雄集合未变而缺
+  names 时只补写 names，不重拉头像、不改模板；资源缺失/损坏明确告警，不静默变成 0 个仍当正常。
+- 与顶栏修复合并时 `prepareTemplates` 必须继续传入 `name`/`alias` 分组键（见下），否则同英雄重复模板
+  的 margin 修复会退回按 championId 分组。
+
+### 2. 第二阶段少部分英雄漏认：同英雄重复模板吃了 margin
+
+- 根因：头像模板里同一英雄有多个 ID/皮肤模板，NCC 前两名可能都是同一英雄；旧 `match` 把同英雄
+  重复模板当竞争候选，分差恒为 0，被 `minMargin` 的"区分度不足"拒绝，于是稳定顶栏 n 个占用只认
+  n-1 个。
+- 修复（`e5f6328`，并入 `ce15ce0`）：`prepareTemplates` 按真实英雄分组键 `name/alias`（无则
+  championId）写入，`match` 的区分度只与**其他英雄**的最高分比较；同英雄基础/变体模板同分不算竞争。
+  模板匹配阈值/几何不改。
+
+### 3. 重随：确认换新立即失效旧标签，只在稳定帧重试
+
+- 可证的旧错误：最新日志 `+768.6s` 卡1 已识别出新卡「家园卫士」（分数 -0.003、分差 10.92），旧实现
+  第一次没查到档位却先保留上一颗「巫妖大脑 S」的档位和名字，直到下一次重试仍查不到才清掉 = 旧标签
+  挂在新卡上，刷新后不立刻更新。日志里 `Δh 0.028472` 是"检测矩形与冻结矩形的高度差"日志，**不是**
+  指纹结构距离，不能拿它证明"翻牌动画中间帧把重试额度烧光"。
+- 修复（`da08835`，并入 `64425be`）：`maybeDetectReroll` 在稳定帧确认换新后立即只清 changed 卡的
+  档位/名字并推送空标签；未变卡保留。`onRecognized` 的 reroll 分支按本次识别结果合并：认出来才画，
+  认不出 (`augmentId=null`) 就不画；未认出卡等稳定帧重试，每卡一轮最多 3 次
+  (`REROLL_RETRY_LIMIT`)，认出来/新一轮刷新/面板复位清零。旧 `decideRerollRetry` 等仅保留为
+  deprecated 兼容纯函数，控制器不再调用。
+- 稳定帧判据（`augment-reroll-retry.ts` 的 `stableRerollRetryIndices`）：本帧非 flat 且与上一帧的指纹
+  结构距离严格 `< 0.03`；不稳定帧只保留 pending、不消耗额度。**局限**：相邻两帧"像"不保证慢速翻牌
+  已结束，尚未用真机逐帧证据证明该保护的必要性；它是防早重试的设计保护，不是已证实的本次故障根因。
+  更正说明见 `263a710`。
+- 真实数据边界的**复核更正**：本批起初把日志里卡1「家园卫士」、卡3「别停止引导」等无档位卡当作
+  德邦总管本局"官方表未收录 → 合法不画"；后来逐局核对发现同一段日志实际是**同一进程连打 7 局**，
+  仅第 1 局认出德邦总管，第 2–7 局一直沿用第一局的表（详见 §二十一）。所以后几局的无档位不能当作
+  数据覆盖的例证，而且还会把别局的海克斯按旧局档位错标；只有第 1 局认到德邦总管时，本英雄表里没有的
+  海克斯才是上述合法无档位。从 §二十一 起这类"已识别但当前英雄表无此条"改画无评级中性徽标，
+  仍不编造档位，也不放松认名阈值。
+
+### 4. 事件额外奖励卡：属性锻造器用中性标签，不冒充海克斯
+
+- 真机截图（`20261128-210207` 录制约 1070s / 11445s 附近）里非 3/7/11/15 级奖励卡的名称为
+  「属性锻造器」下的碎片名，实拍 9 个：力量碎片、生命值碎片、攻击力碎片、攻击速度碎片、暴击碎片、
+  护甲碎片、穿甲碎片、迅捷碎片、坚不可摧碎片。同名碎片可能有不同数值档（如 +10% 攻速/+8 急速 与
+  +25% 攻速/+20 急速），不是固定强度档。
+- 修复（`50df170`）：神经 OCR 闭集词表 = 海克斯 239 + 这 9 个名字；仅白名单命中时返回
+  `kind: 'stat-anvil'`、`augmentId: null`，**不写 dataset / 强度表 / 排名**，不编造 ID。渲染端给灰蓝
+  中性标签：主文案「属性锻造器」、副文案「非海克斯」，不含 S/A/B/C 或百分比；tip 写明无官方强度/
+  选取率、识别自屏幕。中性标签与普通档位同排绘制但不进 `rowLock`/档位；重随后已认出的锻造器不重试、
+  新卡未认出时旧 `kind` 一并清掉。
+- 未收录的同类碎片或别名仍按认不出处理，不画是正确降级；不放松 OCR 阈值。
+
+## 二十一、2026-12-26 后续复核：海克斯型额外奖励卡、跨局串表与无评级中性标签
+
+> 触发：用户补充"事件额外奖励卡在某些场景下是「属性锻造器」，但在某些情况下是海克斯卡片"。
+> §二十.4 只覆盖了旧真机录制里拍到的那 9 个属性锻造器碎片；这次重新核对用户最新 `overlay.log`
+> （v0.4.1，包含同一进程连续 7 局）与现有真机录制，分别修了两类导致海克斯卡无标签/错档的问题。
+
+### 1. 同一进程连打多局一直沿用第一局的英雄与强度表（错档 + 大量漏标）
+
+- 日志证据（`C:\Users\13199\AppData\Local\hexbox\logs\overlay.log` 最新一次运行，第 14194 行起）：
+  进程只启动一次，六次 `进局` 时 `AugmentController` 都重新 `start()`（`+0.0s`），但**只有第 1 局**打出
+  "本局英雄 → 德邦总管 / 强度表…条"的识别日志；第 2–7 局再也没有认英雄/建表日志，却持续按旧表判档。
+  例如第 2 局开面板时「咒语裂变」「自适应防护」被记为"该英雄未收录"，而其 `tier/pickRate` 与
+  德邦总管 #5 的 `builds` 逐条吻合，与别的候选英雄表不符；后几局的"该英雄未收录"卡（如第 6 局
+  「老练狙神」「重型」「家园卫士」、第 3 局「玻璃大炮」等）因此不是数据缺口，而是拿错了英雄。
+- 逐局卡级标签日志（含重随/重复识别）统计：第 1 局正常用德邦表（tier 24 / 未收录 1 / 认不准 2）；
+  第 2–7 局合计旧表档位 207 条、未收录 42 条、认不准 23 条（第 5 局无面板，应为重开/重投局）。
+  这解释了用户看到的"后几局大量海克斯没标签/档位与英雄对不上"。
+- 根因（`561b115` 时）：`resetSession()` 没清 `championId` / `championIdentity` / `tierTable` /
+  `pickRateTable`；`refreshTierTable()` 见 `championId > 0` 直接返回旧表；`sessionToken` 在
+  stop→start 间复用编号使上一局迟到的身份解析也能写进新局；新局报告先于身份解析回来时虽判
+  `champion-unknown`，身份就绪后却没有重绘路径。
+- 修复 `0249c52`：`resetSession()` 清空上述逐局状态并递增 `identityAttempt`；`refreshTierTable()` 在
+  第一个 `await` 前领代次，返回后若已停或代次已旧就整条丢弃；解析失败保持空表；解析成功按
+  `currentCardsEpoch === panelEpoch` 只对**当前仍打开面板**的已有识别结果立即重绘（不拿上一块
+  面板的旧卡出图）。未改认名/门控/节流阈值。
+
+### 2. 已识别常规海克斯但当前英雄无官方档位：画无评级中性徽标，不编档
+
+- 跨局修好后，仍有第二类"无标签"：本局英雄已认出、卡也认出是普通海克斯（`augmentId` 非 null、
+  `name` 非空），但该英雄的官方 `builds` 强度表为空或未收录这颗（前者是识别名已核准，仅因
+  官方覆盖缺口；后者是官方表没有该条）。旧逻辑把这两种和"认不准"一样整卡不画；用户的事件奖励卡
+  在非锻造器场景下就是普通海克斯卡，不能靠"仅识别属性锻造器"覆盖。
+- 修复 `09582bd`：新增 `packages/vision/src/augment-neutral-label.ts`，控制器改用
+  `resolveAugmentLabel()`：
+  - 仅当**已识别常规海克斯**（`augmentId !== null`、`name` 非空、非属性锻造器、英雄已认出）且
+    `augmentWithholdReason()` 原因为 `tier-table-empty` / `augment-not-in-table`、坐标可用时，
+    `withholdReason = null`、`neutralReason = 原原因码`、`tier = null`、`pickRate = null`，生成
+    `style: 'neutral-hex'` 灰蓝 `#8b96ad` 两行中性徽标：主文案「已识别海克斯」，副文案
+    「本英雄暂无官方评级」（表为空）或「官方表未收录」（单条缺失）。
+  - 悬停 tip 显示识别名、原因说明（本局英雄官方强度表为空/该英雄表未收录）、"不显示评级；
+    无官方强度/选取率数据"与"识别自屏幕"；**不显示 S/A/B/C 或百分比/选取率**，不写 dataset /
+    rankings / builds，不伪造档位或选取率。中性徽标独立于 `augmentTierLabelsLocked()` / `rowLock`，
+    与档位徽标/属性锻造器同排绘制但不占整排行基准，不影响另外两张有档位卡的既有序。
+  - 认不准（`card-unrecognized`）、英雄未知（`champion-unknown`）、缺帧尺寸/坐标仍不画；属性锻造器
+    仍走 §二十.4 的「属性锻造器 / 非海克斯」徽标，不变。`augmentWithholdReason()` 纯函数的旧返回
+    保留；`labels.events[].items[]` 增 `neutralReason`，`drawn`/`withholdReason`/diag/labelRows
+    同步；渲染层 `LabelStyle` 新增 `neutral-hex`（排版与灰蓝中性框共用，无档位字母/描边）。
+
+### 3. 验证与边界
+
+- 2026-12-26 门禁：`pnpm test` **1379 项全绿**（core 53 / vision 815 / lcu 147 / overlay 147 /
+  provider-communitydragon 16 / provider-tencent 50 / data-store 31 / data-cli 82 / web 38；
+  以实际输出为准），`pnpm typecheck` 全绿，`pnpm check:docs`、`pnpm build` 见交付记录；新增 3 个
+  跨局控制器测试、6 个中性徽标纯函数测试及对应状态测试（`augment-controller-status.test.ts`
+  "跨局重置…"、"迟到…代次保护"、"第二局身份解析晚于识别报告…"；`augment-neutral-label.test.ts`）。
+- 边界：本次没有重拍真机画面——用户新日志**没有保存识别帧/录制**，旧真机录制里的额外奖励卡
+  抽样均为属性锻造器碎片；**海克斯型额外奖励卡**走的是与普通面板相同的识别→档位/中性徽标路径，
+  已用控制器/纯函数测试覆盖"已认出但无表数据 → 中性徽标"，但不是用真实海克斯额外奖励帧的
+  实测截图证明。多局修复是在同一日志证据上的离线控制器回归，未在真机连打多局重跑；若后续实机
+  仍有漏标，应优先查该局的身份识别日志及"认不准"原因，不能再只归为属性锻造器白名单问题。
+- 测试计数变更：1370 → 1379（vision 809→815、overlay 144→147、总 +9；data-cli 82 为前批）。

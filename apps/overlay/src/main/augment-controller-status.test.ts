@@ -62,6 +62,7 @@ const GEOMETRY: AugmentCaptureGeometry = {
 };
 
 const AATROX = 266;
+const GAREN = 86;
 const UNKNOWN_HERO = 999;
 
 function identityOf(championId: number, championName: string): ChampionIdentity {
@@ -103,6 +104,27 @@ function makeBuilds(): ChampionDetailSet {
       makeDetail(AATROX, [
         { rank: 1, augmentId: 1001, level: 'kGold', pickRate: 0.125, tier: 'S' },
         { rank: 2, augmentId: 1002, level: 'kSilver', pickRate: 0.073, tier: 'A' },
+      ]),
+    ],
+  };
+}
+
+/**
+ * 两位英雄（亚托克斯 / 盖伦）的强度表，**同一个 augmentId 档位不同**：
+ * 1001 = 亚托克斯 S / 盖伦 B，1002 = 亚托克斯 A / 盖伦 C。
+ * 跨局测试用它一眼区分"还在用上一局的表"还是"已经用上本局英雄的新表"。
+ */
+function makeTwoHeroBuilds(): ChampionDetailSet {
+  return {
+    meta: { source: 'test', dataDate: '20261218', fetchedAt: '2026-12-18T00:00:00Z', count: 2 },
+    details: [
+      makeDetail(AATROX, [
+        { rank: 1, augmentId: 1001, level: 'kGold', pickRate: 0.125, tier: 'S' },
+        { rank: 2, augmentId: 1002, level: 'kSilver', pickRate: 0.073, tier: 'A' },
+      ]),
+      makeDetail(GAREN, [
+        { rank: 1, augmentId: 1001, level: 'kGold', pickRate: 0.05, tier: 'B' },
+        { rank: 2, augmentId: 1002, level: 'kSilver', pickRate: 0.03, tier: 'C' },
       ]),
     ],
   };
@@ -217,6 +239,8 @@ interface Harness {
 function createHarness(options: {
   readonly trigger: 'api' | 'pixel';
   readonly identity: ChampionIdentity;
+  /** 覆盖认英雄（跨局测试：同一实例每一局返回不同身份，或让解析挂起/迟到）。 */
+  readonly resolveIdentity?: () => Promise<ChampionIdentity>;
   readonly builds: ChampionDetailSet | null;
   readonly liveData?: () => AugmentLiveData;
 }): Harness {
@@ -244,7 +268,7 @@ function createHarness(options: {
     inMatch: () => true,
     now: () => clock.now,
     resolveGeometry: async () => GEOMETRY,
-    resolveIdentity: async () => options.identity,
+    resolveIdentity: options.resolveIdentity ?? (async () => options.identity),
     liveData:
       options.liveData ??
       // refreshTierTable 的缺省注入会求值 `liveClient()`；注入 resolveIdentity 时它拿到的是
@@ -415,7 +439,7 @@ function itemByIndex(row: AugmentLabelRow, index: number): AugmentLabelItemRow {
 /* 1) 逐卡原因码：与真实推送/不画一致 + 可达性                            */
 /* ------------------------------------------------------------------ */
 
-test('withholdReason 与真实推送/不画逐卡一致：S/A 画出、认不准给出原因、未收录给出原因', async () => {
+test('withholdReason 与真实推送/不画逐卡一致：S/A 画出、认不准不画、未收录画中性徽标', async () => {
   const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
   await h.start();
   const stream = h.capture();
@@ -457,7 +481,7 @@ test('withholdReason 与真实推送/不画逐卡一致：S/A 画出、认不准
   assert.equal(push1.diag, '海克斯强度 2 个：卡1=S 卡2=A 卡3=-');
   assert.ok(h.logs.some((l) => l.includes('不画（认不准）[card-unrecognized]')));
 
-  // ── 第二块面板：强度表非空但卡不在表里 → augment-not-in-table ──────────
+  // ── 第二块面板：强度表非空但卡不在表里 → 已识别海克斯的中性徽标 ──────────
   closePanel(h);
   assert.equal(h.controller.snapshot().panelState, 'closed');
   assert.ok(h.clears.length >= 1, '关边沿必须清标签');
@@ -472,17 +496,58 @@ test('withholdReason 与真实推送/不画逐卡一致：S/A 画出、认不准
   const row2 = lastRow(h);
   const unknown = itemByIndex(row2, 1);
   assert.deepEqual(
-    { drawn: unknown.drawn, reason: unknown.withholdReason, tier: unknown.tier, rect: unknown.rect, screen: unknown.screen },
-    { drawn: false, reason: 'augment-not-in-table', tier: null, rect: null, screen: null },
+    {
+      drawn: unknown.drawn,
+      reason: unknown.withholdReason,
+      neutral: unknown.neutralReason,
+      tier: unknown.tier,
+      pickRate: unknown.pickRate,
+    },
+    {
+      drawn: true,
+      reason: null,
+      neutral: 'augment-not-in-table',
+      tier: null,
+      pickRate: null,
+    },
   );
   assert.equal(unknown.augmentId, 9999);
   assert.equal(unknown.name, '未收录测试卡');
+  assert.ok(unknown.rect !== null, '中性徽标也应带归一化矩形');
+  assert.equal(unknown.screen?.style, 'neutral-hex');
+  assert.equal(unknown.screen?.text, '已识别海克斯');
+  assert.equal(unknown.screen?.subText, '官方表未收录');
+  assert.equal(unknown.screen?.color, '#8b96ad');
+  assert.equal('tier' in unknown.screen!, false, '中性徽标不得带档位字段');
+  assert.equal('pickRate' in unknown.screen!, false, '中性徽标不得带选取率字段');
   assert.equal(itemByIndex(row2, 2).drawn, true);
   assert.equal(itemByIndex(row2, 3).drawn, true);
-  assert.equal(h.pushes.at(-1)!.labels.length, 2);
-  assert.equal(h.pushes.at(-1)!.diag, '海克斯强度 2 个：卡1=- 卡2=S 卡3=A');
+  assert.equal(itemByIndex(row2, 2).neutralReason, null);
+  assert.equal(row2.rowBand?.lockedCards, 2, '中性徽标不进入 rowLock（仍只计 1001/1002 两张档位卡）');
+  assert.equal(h.pushes.at(-1)!.labels.length, 3);
+  assert.equal(
+    h.pushes.at(-1)!.diag,
+    '海克斯强度 2 个，已识别未评级海克斯 1 个：卡1=已识别海克斯 卡2=S 卡3=A',
+  );
+  const unknownPush = h.pushes.at(-1)!.labels.find((l) => l.text === '已识别海克斯');
+  assert.ok(unknownPush, '未收录卡应推送“已识别海克斯”中性标签');
+  assert.equal(unknownPush.style, 'neutral-hex');
+  assert.equal(unknownPush.sub, '官方表未收录');
+  assert.equal(unknownPush.hasData, false);
+  assert.match(unknownPush.tipTitle ?? '', /未收录测试卡/);
+  assert.match((unknownPush.tip ?? []).join(' '), /识别名：未收录测试卡/);
+  assert.match((unknownPush.tip ?? []).join(' '), /未收录/);
+  assert.match((unknownPush.tip ?? []).join(' '), /不显示评级/);
   assertRowMatchesPush(h, row2);
-  assert.ok(h.logs.some((l) => l.includes('不画（该英雄未收录这颗海克斯）[augment-not-in-table]')));
+  assert.ok(
+    h.logs.some(
+      (l) =>
+        l.includes('中性标签：卡1 → 已识别海克斯') &&
+        l.includes('官方表未收录') &&
+        l.includes('augment-not-in-table') &&
+        l.includes('未收录测试卡'),
+    ),
+  );
 
   await h.controller.stop('test');
 });
@@ -507,7 +572,7 @@ test('champion-unknown：未认出本局英雄 → 逐卡给出原因、整批�
   await h.controller.stop('test');
 });
 
-test('tier-table-empty：英雄已认出但 builds 里没有其强度表 → 与“单卡未收录”区分开', async () => {
+test('tier-table-empty：英雄已认出但无强度表 → 已识别海克斯画中性徽标，认不准仍不画', async () => {
   const h = createHarness({ trigger: 'pixel', identity: identityOf(UNKNOWN_HERO, '无数据英雄'), builds: makeBuilds() });
   await h.start();
   openPanel(h);
@@ -516,14 +581,34 @@ test('tier-table-empty：英雄已认出但 builds 里没有其强度表 → 与
   const row = lastRow(h);
   const first = itemByIndex(row, 1);
   assert.deepEqual(
-    { drawn: first.drawn, reason: first.withholdReason, tier: first.tier, screen: first.screen },
-    { drawn: false, reason: 'tier-table-empty', tier: null, screen: null },
+    {
+      drawn: first.drawn,
+      reason: first.withholdReason,
+      neutral: first.neutralReason,
+      tier: first.tier,
+      pickRate: first.pickRate,
+    },
+    { drawn: true, reason: null, neutral: 'tier-table-empty', tier: null, pickRate: null },
   );
+  assert.equal(first.screen?.style, 'neutral-hex');
+  assert.equal(first.screen?.text, '已识别海克斯');
+  assert.equal(first.screen?.subText, '本英雄暂无官方评级');
+  assert.equal(first.screen?.color, '#8b96ad');
+  assert.ok(row.rowBand === null, '没有可画档位的卡 → 不锁整行基准');
   assert.equal(itemByIndex(row, 2).withholdReason, 'card-unrecognized');
-  assert.equal(h.pushes.at(-1)!.active, false);
-  assert.deepEqual(h.pushes.at(-1)!.labels, []);
+  assert.equal(itemByIndex(row, 2).neutralReason, null);
+  assert.equal(h.pushes.at(-1)!.active, true);
+  assert.equal(h.pushes.at(-1)!.labels.length, 1);
+  assert.equal(h.pushes.at(-1)!.labels[0]!.style, 'neutral-hex');
+  assert.equal(
+    h.pushes.at(-1)!.diag,
+    '海克斯强度 0 个，已识别未评级海克斯 1 个：卡1=已识别海克斯 卡2=-',
+  );
   assertRowMatchesPush(h, row);
-  assert.ok(h.logs.some((l) => l.includes('[tier-table-empty]')));
+  assert.ok(
+    h.logs.some((l) => l.includes('中性标签：卡1 → 已识别海克斯') && l.includes('tier-table-empty')),
+  );
+  assert.ok(h.logs.some((l) => l.includes('不画（认不准）[card-unrecognized]')));
   await h.controller.stop('test');
 });
 
@@ -646,13 +731,17 @@ test('多帧纪律：1 帧 found 不开、2 帧才开；2 帧 not-found 不关�
   );
   const rowB = lastRow(h);
   assert.equal(rowB.rowBand?.justLocked, true, '新面板必须重新锁整行');
-  assert.equal(rowB.rowBand?.lockedCards, 2, '本报告可画 2 张（1002 / 1001），锁只计可画的卡');
+  assert.equal(
+    rowB.rowBand?.lockedCards,
+    2,
+    '整行基准只计有档位的 2 张（1002 / 1001）；未收录卡走中性徽标，不进 rowLock',
+  );
   assert.deepEqual(
-    rowB.items.map((i) => [i.augmentId, i.drawn, i.withholdReason]),
+    rowB.items.map((i) => [i.augmentId, i.drawn, i.withholdReason, i.neutralReason]),
     [
-      [1002, true, null],
-      [9999, false, 'augment-not-in-table'],
-      [1001, true, null],
+      [1002, true, null, null],
+      [9999, true, null, 'augment-not-in-table'],
+      [1001, true, null, null],
     ],
   );
   // 与上一行相比，能画的卡（1002/1001）基准 y/h 同一面板内一致；行内三卡共享同一条 band
@@ -660,11 +749,16 @@ test('多帧纪律：1 帧 found 不开、2 帧才开；2 帧 not-found 不关�
   assert.notEqual(rowA.rowBand!.lockedAtMs, 0);
   assertRowMatchesPush(h, rowB);
   const drawnB = rowB.items.filter((i) => i.drawn);
-  assert.equal(drawnB.length, 2);
-  const ys = drawnB.map((i) => i.screen!.y);
-  assert.equal(ys[0], ys[1], '同一行内画出的标签共享同一整行基准 y');
-  const hs = drawnB.map((i) => i.screen!.h);
-  assert.equal(hs[0], hs[1], '同一行内画出的标签共享同一框高');
+  assert.equal(drawnB.length, 3, '两张档位标签 + 一张“已识别海克斯”中性徽标');
+  const tierDrawn = drawnB.filter((i) => i.screen?.style === 'tier');
+  assert.equal(tierDrawn.length, 2);
+  const ys = tierDrawn.map((i) => i.screen!.y);
+  assert.equal(ys[0], ys[1], '同一行内档位标签共享同一整行基准 y');
+  const hs = tierDrawn.map((i) => i.screen!.h);
+  assert.equal(hs[0], hs[1], '同一行内档位标签共享同一框高');
+  const neutralDrawn = drawnB.find((i) => i.augmentId === 9999)!;
+  assert.equal(neutralDrawn.screen?.style, 'neutral-hex');
+  assert.notEqual(neutralDrawn.screen!.y, ys[0], '中性徽标在自己的底部空白区，不参与整行基准');
 
   await h.controller.stop('test');
 });
@@ -990,7 +1084,8 @@ test('账本 FIFO：幽灵 open 被重随报告跳过/销账后，下一面板�
   );
   snap = h.controller.snapshot();
   assert.equal(snap.droppedRecognitions.length, 0, '重随报告合法，应被接受并消费掉幽灵 open');
-  assert.equal(snap.labels.length, 2);
+  // 3 行 = 开面板那行 + **确认换新→旧标签立即失效**那行（2026-12-26 新增）+ 这次重随报告
+  assert.equal(snap.labels.length, 3);
   assert.equal(h.pushes.at(-1)!.labels.length, 2, '重随后仍画 2 张（1001 / 1002）');
 
   // ── 关面板 #1，再开面板 #2（epoch 2）→ 在案 [open#3(epoch 2)]（旧代码会残留幽灵在队头） ──
@@ -1022,6 +1117,213 @@ test('账本 FIFO：幽灵 open 被重随报告跳过/销账后，下一面板�
   assertRowMatchesPush(h, row);
   await h.controller.stop('test');
   assert.equal(stream.stopped, true);
+});
+
+test('单卡刷新：确认换新立即清旧标签；不稳定帧不耗重试额度；稳定帧重试成功后恢复标签', async () => {
+  const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
+  await h.start();
+  const stream = h.capture();
+  const base = synthFingerprint('base');
+  const changed = synthFingerprint('changed');
+
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [recCard(0, 1001, '旧卡 S'), recCard(1, 1002, '旧卡 A'), recCard(2, 1001, '旧卡 S')],
+      fingerprints: [base, base, base],
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 3, '开面板三张都有标签');
+
+  // 等过开面板 settle 窗口，再让卡 1 换新：第 1 帧不稳定，第 2 帧稳定才判定。
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, 1, '变化第一帧还不稳定，不发重随识别');
+  assert.equal(h.pushes.at(-1)!.labels.length, 3, '未稳帧不动标签（也还没判定换新）');
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, 2, '稳定帧发出单卡重随识别');
+  assert.deepEqual(stream.recognizeCalls[1], [0]);
+
+  // 【关键】重认报告还没回来，旧卡 1 的标签就必须失效 —— 绝不能把旧字母挂在新卡上。
+  assert.equal(h.pushes.at(-1)!.labels.length, 2, '检测到换新 → 旧标签立即失效（只留未变的卡 2/3）');
+  assert.equal(lastRow(h).items[0]!.drawn, false);
+  assert.equal(lastRow(h).items[1]!.drawn, true);
+  assert.equal(lastRow(h).items[2]!.drawn, true);
+
+  // 第一次重认：认不出 → 卡 1 不画（不得保留旧标签）；未变的卡 2/3 照常保留。
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0],
+      cards: [recCard(0, null, null)],
+      fingerprints: [changed, base, base],
+      requestId: stream.recognizeRequestIds[1],
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 2, '认不出 → 卡 1 不画（不拿旧标签顶着），卡 2/3 保留');
+  assert.equal(lastRow(h).items[0]!.drawn, false);
+  assert.equal(lastRow(h).items[1]!.drawn, true);
+
+  // 不稳定帧（画面还在动：指纹又变回 base 再变回 changed）→ 不得发重试，也不得消耗重试额度。
+  const callsAfterFail = stream.recognizeCalls.length;
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsAfterFail, '不稳定帧不得发重试');
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsAfterFail, '刚回到稳定内容的第一帧仍不算稳定');
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsAfterFail + 1, '稳定帧才发重试');
+  assert.deepEqual(stream.recognizeCalls.at(-1), [0]);
+
+  // 重试成功 → 新卡标签恢复，并且显示的是新卡的档位。
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0],
+      cards: [recCard(0, 1002, '新卡 A')],
+      fingerprints: [changed, base, base],
+      requestId: stream.recognizeRequestIds.at(-1),
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 3, '稳定帧重试成功后恢复 3 个标签');
+  assert.equal(lastRow(h).items[0]!.tier, 'A');
+  assert.equal(lastRow(h).items[0]!.name, '新卡 A');
+  await h.controller.stop('test');
+});
+
+test('多卡刷新：部分认不出只清那几张，已确认未变的卡保留；认出的新卡照常更新', async () => {
+  const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
+  await h.start();
+  const stream = h.capture();
+  const base = synthFingerprint('base');
+  const changed = synthFingerprint('changed');
+
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [recCard(0, 1001, '旧卡 S'), recCard(1, 1002, '旧卡 A'), recCard(2, 1001, '旧卡 S')],
+      fingerprints: [base, base, base],
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 3);
+
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, changed, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, changed, base] });
+  assert.deepEqual(stream.recognizeCalls.at(-1), [0, 1], '只重认确认换新的卡 1/2');
+
+  // 确认换新的卡 1/2 旧标签立即失效；未变的卡 3 仍画着。
+  assert.equal(h.pushes.at(-1)!.labels.length, 1, '仅未变的卡 3 保留标签');
+  assert.equal(lastRow(h).items[0]!.drawn, false);
+  assert.equal(lastRow(h).items[1]!.drawn, false);
+  assert.equal(lastRow(h).items[2]!.drawn, true);
+
+  // 卡 1 认出新卡（A 档），卡 2 认不出；卡 3 未变 → 保留自己的 S 档。
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0, 1],
+      cards: [recCard(0, 1002, '新卡 A'), recCard(1, null, null)],
+      fingerprints: [changed, changed, base],
+      requestId: stream.recognizeRequestIds.at(-1),
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 2, '卡 1 新标签 + 卡 3 旧标签；卡 2 不画');
+  assert.equal(lastRow(h).items[0]!.tier, 'A');
+  assert.equal(lastRow(h).items[0]!.name, '新卡 A');
+  assert.equal(lastRow(h).items[1]!.drawn, false);
+  assert.equal(lastRow(h).items[2]!.drawn, true);
+  assert.equal(lastRow(h).items[2]!.tier, 'S');
+  assert.equal(h.clears.length, 0, '部分失败不得走整批 clear()');
+  await h.controller.stop('test');
+});
+
+test('重试额度按稳定帧计（最多 3 次）用尽后留空但不锁死：下一轮刷新重新给额度并恢复', async () => {
+  const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
+  await h.start();
+  const stream = h.capture();
+  const base = synthFingerprint('base');
+  const changed = synthFingerprint('changed');
+
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [recCard(0, 1001, '旧卡 S'), recCard(1, 1002, '旧卡 A'), recCard(2, 1001, '旧卡 S')],
+      fingerprints: [base, base, base],
+    }),
+  );
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  // 初次重认：认不出 → 该卡不画（其余卡不动）
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0],
+      cards: [recCard(0, null, null)],
+      fingerprints: [changed, base, base],
+      requestId: stream.recognizeRequestIds.at(-1),
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 2);
+
+  // 3 次稳定帧重试都失败：每次都是稳定帧（上一帧==本帧）→ 才发、才计数。
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const calls = stream.recognizeCalls.length;
+    h.clock.now += 500;
+    stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+    assert.equal(stream.recognizeCalls.length, calls + 1, `第 ${attempt} 次稳定帧重试`);
+    assert.deepEqual(stream.recognizeCalls.at(-1), [0]);
+    stream.emitReport(
+      report({
+        origin: 'reroll',
+        refreshed: [0],
+        cards: [recCard(0, null, null)],
+        fingerprints: [changed, base, base],
+        requestId: stream.recognizeRequestIds.at(-1),
+      }),
+    );
+    assert.equal(h.pushes.at(-1)!.labels.length, 2, '仍不画卡 1，也未误伤卡 2/3');
+  }
+
+  // 额度用尽后再来稳定帧：停在"不画"状态，不无限重试刷屏。
+  const callsExhausted = stream.recognizeCalls.length;
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [changed, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsExhausted, '额度用尽后不再重发（不锁死）');
+
+  // 下一轮刷新（changed → base）：第一帧还不稳，第二帧稳定 → 重新得到重认机会。
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsExhausted, '新变化的第一帧仍不算稳定');
+  h.clock.now += 500;
+  stream.emitFrame({ found: true, fingerprints: [base, base, base] });
+  assert.equal(stream.recognizeCalls.length, callsExhausted + 1, '下一轮刷新重新获得重认机会');
+  assert.deepEqual(stream.recognizeCalls.at(-1), [0]);
+  stream.emitReport(
+    report({
+      origin: 'reroll',
+      refreshed: [0],
+      cards: [recCard(0, 1002, '新卡 A')],
+      fingerprints: [base, base, base],
+      requestId: stream.recognizeRequestIds.at(-1),
+    }),
+  );
+  assert.equal(h.pushes.at(-1)!.labels.length, 3, '下一轮认出来 → 标签恢复');
+  assert.equal(lastRow(h).items[0]!.tier, 'A');
+  assert.equal(lastRow(h).items[0]!.name, '新卡 A');
+  await h.controller.stop('test');
 });
 
 test('同形状幽灵（requestId）：幽灵 open(epoch1) 不抢新面板 open(epoch2)，旧报告 stale-panel、新报告照常画出标签', async () => {
@@ -1196,4 +1498,294 @@ test('零取帧纪律：api 模式启动只等“门控已就绪”，不递帧�
     (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = realSetTimeout;
     await h.controller.stop('test');
   }
+});
+
+/* ------------------------------------------------------------------ */
+/* 6) 属性锻造器：中性徽标（不是海克斯，不查档位/选取率）                */
+/* ------------------------------------------------------------------ */
+
+test('属性锻造器：中性徽标与海克斯同排不串；纯锻造器面板不建 rowBand、不给档位/选取率', async () => {
+  const h = createHarness({ trigger: 'pixel', identity: identityOf(AATROX, '亚托克斯'), builds: makeBuilds() });
+  await h.start();
+  const stream = h.capture();
+  const anvil = (i: number, name: string): RecognizedCard => ({
+    ...recCard(i, null, name),
+    kind: 'stat-anvil',
+    score: -1.2,
+    margin: 5,
+  });
+
+  // ── 混合面板：S 档海克斯 + 锻造器 + 认不准 ──
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [recCard(0, 1001, 'S 档测试卡'), anvil(1, '迅捷碎片'), recCard(2, null, null)],
+    }),
+  );
+  const row = lastRow(h);
+  const s = itemByIndex(row, 1);
+  const a = itemByIndex(row, 2);
+  const u = itemByIndex(row, 3);
+  assert.equal(s.drawn, true);
+  assert.deepEqual(
+    { drawn: a.drawn, reason: a.withholdReason, tier: a.tier, pickRate: a.pickRate, id: a.augmentId, name: a.name },
+    { drawn: true, reason: null, tier: null, pickRate: null, id: null, name: '迅捷碎片' },
+  );
+  assert.equal(a.screen?.style, 'stat-anvil');
+  assert.equal(a.screen?.text, '属性锻造器');
+  assert.equal(a.screen?.subText, '非海克斯');
+  assert.equal(u.drawn, false);
+  assert.equal(u.withholdReason, 'card-unrecognized');
+  assert.equal(u.screen, null);
+  assert.equal(row.rowBand?.lockedCards, 1, '整行基准只计 1 张有档位的海克斯');
+
+  const push = h.pushes.at(-1)!;
+  assert.deepEqual(push.labels.map((l) => l.style), ['tier', 'stat-anvil']);
+  assert.equal(push.diag, '海克斯强度 1 个，属性锻造器 1 个：卡1=S 卡2=属性锻造器 卡3=-');
+  const neutral = push.labels[1]!;
+  assert.equal(neutral.text, '属性锻造器');
+  assert.equal(neutral.sub, '非海克斯');
+  assert.equal(neutral.hasData, false);
+  assert.equal(neutral.color, '#8b96ad');
+  assert.equal(neutral.tipTitle, '属性锻造器 · 非海克斯');
+  assert.ok(neutral.tip?.some((l) => l.includes('无官方强度/选取率数据')));
+  assert.ok(!/[%％]/.test(`${neutral.text}${neutral.sub}${neutral.tip?.join('') ?? ''}`));
+  assert.equal(neutral.style, 'stat-anvil');
+  assert.equal('tier' in neutral, false);
+  assert.equal('augmentId' in neutral, false);
+  assertRowMatchesPush(h, row);
+  assert.ok(h.logs.some((l) => l.includes('中性标签：卡2 → 属性锻造器')));
+  assert.ok(!h.logs.some((l) => l.includes('不画（认不准）') && l.includes('卡2')));
+
+  // ── 纯属性锻造器面板：三张都画中性徽标，不建海克斯 rowBand ──
+  const logsBeforeSecondPanel = h.logs.length;
+  closePanel(h);
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [anvil(0, '迅捷碎片'), anvil(1, '穿甲碎片'), anvil(2, '护甲碎片')],
+    }),
+  );
+  const row2 = lastRow(h);
+  assert.deepEqual(row2.items.map((i) => i.drawn), [true, true, true]);
+  assert.ok(
+    row2.items.every(
+      (i) => i.withholdReason === null && i.tier === null && i.pickRate === null && i.augmentId === null,
+    ),
+  );
+  assert.ok(row2.items.every((i) => i.screen?.style === 'stat-anvil' && i.screen.subText === '非海克斯'));
+  assert.equal(row2.rowBand, null, '属性锻造器不参与海克斯整行对齐/基准锁');
+  const push2 = h.pushes.at(-1)!;
+  assert.equal(push2.labels.length, 3);
+  assert.ok(push2.labels.every((l) => l.text === '属性锻造器' && l.sub === '非海克斯'));
+  assert.equal(push2.diag, '海克斯强度 0 个，属性锻造器 3 个：卡1=属性锻造器 卡2=属性锻造器 卡3=属性锻造器');
+  assert.ok(!h.logs.slice(logsBeforeSecondPanel).some((l) => l.includes('不画（认不准）')));
+  assertRowMatchesPush(h, row2);
+
+  await h.controller.stop('test');
+});
+
+/* ------------------------------------------------------------------ */
+/* 7) 跨局重置：上一局的英雄 / 强度表不得带进下一局                      */
+/* ------------------------------------------------------------------ */
+
+/** 让挂起的身份解析 / start() 续体跑完（微任务 + 一次 macrotask）。 */
+const flushAsync = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('跨局重置：第二局先清空旧表 → 无身份时不沿用旧档位 → 新英雄解析后按新表画档', async () => {
+  let nextIdentity: ChampionIdentity = identityOf(AATROX, '亚托克斯');
+  const h = createHarness({
+    trigger: 'pixel',
+    identity: identityOf(0, ''),
+    resolveIdentity: async () => nextIdentity,
+    builds: makeTwoHeroBuilds(),
+  });
+
+  // ── 第一局：亚托克斯的 S / A 档正常画出 ──────────────────────────────
+  await h.start();
+  const stream = h.capture();
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [
+        recCard(0, 1001, 'S 档测试卡'),
+        recCard(1, 1002, 'A 档测试卡'),
+        recCard(2, null, null),
+      ],
+    }),
+  );
+  {
+    const row = lastRow(h);
+    assert.equal(itemByIndex(row, 1).tier, 'S');
+    assert.equal(itemByIndex(row, 1).drawn, true);
+    assert.equal(itemByIndex(row, 2).tier, 'A');
+    assert.equal(row.championId, AATROX);
+  }
+  closePanel(h);
+  assert.equal(await h.controller.stop('第一局结束'), true);
+
+  // ── 第二局：同一个控制器实例 start()；此刻还没认出本局英雄 ─────────────
+  nextIdentity = identityOf(0, '');
+  await h.start();
+  {
+    const ch = h.controller.snapshot().champion;
+    assert.equal(ch.championId, 0, '第二局开始后不得残留上一局的 championId');
+    assert.equal(ch.tierCount, 0, '第二局开始后不得残留上一局的强度表');
+    assert.equal(ch.pickRateCount, 0, '第二局开始后不得残留上一局的选取率表');
+  }
+
+  // 没认出本局英雄：上一局亚托克斯的 S / A 绝不能挂到这一局的卡上 → 宁可不画
+  const stream2 = h.capture();
+  openPanel(h);
+  stream2.emitReport(
+    report({ cards: [recCard(0, 1001, 'S 档测试卡'), recCard(1, 1002, 'A 档测试卡')] }),
+  );
+  {
+    const row = lastRow(h);
+    assert.equal(itemByIndex(row, 1).withholdReason, 'champion-unknown', '没认出英雄时不能沿用上一局档位');
+    assert.equal(itemByIndex(row, 2).withholdReason, 'champion-unknown', '没认出英雄时不能沿用上一局档位');
+    assert.equal(itemByIndex(row, 1).tier, null);
+    assert.equal(itemByIndex(row, 2).tier, null);
+    assert.equal(h.pushes.at(-1)!.active, false);
+    assert.deepEqual(h.pushes.at(-1)!.labels, []);
+    assert.ok(row.items.every((i) => i.screen === null));
+    assertRowMatchesPush(h, row);
+  }
+
+  // ── 新局英雄解析出来了（盖伦）→ 按盖伦的新表画，不再用亚托克斯的表 ──────
+  nextIdentity = identityOf(GAREN, '盖伦');
+  closePanel(h);
+  openPanel(h); // 开边沿重试认英雄（真实入口：refreshTierTable(this.live)）
+  await flushAsync();
+  {
+    const ch = h.controller.snapshot().champion;
+    assert.equal(ch.championId, GAREN);
+    assert.equal(ch.name, '盖伦');
+    assert.equal(ch.tierCount, 2, '应换成盖伦的强度表');
+    assert.equal(ch.pickRateCount, 2);
+  }
+  stream2.emitReport(
+    report({ cards: [recCard(0, 1001, 'S 档测试卡'), recCard(1, 1002, 'A 档测试卡')] }),
+  );
+  {
+    const row = lastRow(h);
+    assert.deepEqual(
+      { drawn: itemByIndex(row, 1).drawn, tier: itemByIndex(row, 1).tier, pickRate: itemByIndex(row, 1).pickRate },
+      { drawn: true, tier: 'B', pickRate: 0.05 },
+    );
+    assert.deepEqual(
+      { drawn: itemByIndex(row, 2).drawn, tier: itemByIndex(row, 2).tier, pickRate: itemByIndex(row, 2).pickRate },
+      { drawn: true, tier: 'C', pickRate: 0.03 },
+    );
+    assert.equal(row.championId, GAREN);
+    assert.equal(h.pushes.at(-1)!.labels.length, 2);
+    assertRowMatchesPush(h, row);
+  }
+  await h.controller.stop('test');
+});
+
+test('迟到的上一局身份解析不得写进新一局（stop→start 令牌复用时的代次保护）', async () => {
+  const pending: Array<(id: ChampionIdentity) => void> = [];
+  const h = createHarness({
+    trigger: 'pixel',
+    identity: identityOf(0, ''),
+    resolveIdentity: () =>
+      new Promise<ChampionIdentity>((resolve) => {
+        pending.push(resolve);
+      }),
+    builds: makeTwoHeroBuilds(),
+  });
+
+  // 第一局启动：卡在"认英雄"这一步（解析 Promise 未决）
+  const start1 = h.controller.start(1);
+  await flushAsync();
+  assert.equal(pending.length, 1, '第一局 start() 应在等认英雄');
+
+  // 第一局作废（对局切换），第二局立刻开始 —— 令牌 2，新的解析挂起
+  assert.equal(h.controller.stop('第一局结束', { token: 1 }), true);
+  const start2 = h.controller.start(2);
+  await flushAsync();
+  assert.equal(pending.length, 2, '第二局 start() 应发起新的认英雄');
+
+  // 第一局的旧解析此时才回来（亚托克斯）→ 绝不能被当成新局英雄
+  pending[0]!(identityOf(AATROX, '亚托克斯'));
+  await start1;
+  await flushAsync();
+  {
+    const snap = h.controller.snapshot();
+    assert.equal(snap.champion.championId, 0, '上一局迟到的身份不得写进新一局');
+    assert.equal(snap.champion.tierCount, 0, '上一局迟到的强度表不得写进新一局');
+    assert.equal(snap.running, true, '第二局仍应在跑');
+  }
+
+  // 第二局解析为新英雄 → 正常生效
+  pending[1]!(identityOf(GAREN, '盖伦'));
+  await start2;
+  {
+    const ch = h.controller.snapshot().champion;
+    assert.equal(ch.championId, GAREN);
+    assert.equal(ch.name, '盖伦');
+    assert.equal(ch.tierCount, 2);
+  }
+  await h.controller.stop('test', { token: 2 });
+});
+
+test('第二局身份解析晚于识别报告：解析为新英雄后按新表重绘（不再停在 champion-unknown）', async () => {
+  let nextIdentity: ChampionIdentity = identityOf(AATROX, '亚托克斯');
+  const h = createHarness({
+    trigger: 'pixel',
+    identity: identityOf(0, ''),
+    resolveIdentity: async () => nextIdentity,
+    builds: makeTwoHeroBuilds(),
+  });
+  await h.start();
+  assert.equal(h.controller.snapshot().champion.championId, AATROX);
+  closePanel(h);
+  await h.controller.stop('第一局结束');
+
+  // 第二局：start() 时还没认出英雄
+  nextIdentity = identityOf(0, '');
+  await h.start();
+  const stream = h.capture();
+
+  // 面板打开 → 开边沿重试认英雄（此刻已能认出盖伦）；识别报告先到一步
+  nextIdentity = identityOf(GAREN, '盖伦');
+  openPanel(h);
+  stream.emitReport(
+    report({
+      cards: [
+        recCard(0, 1001, 'S 档测试卡'),
+        recCard(1, 1002, 'A 档测试卡'),
+        recCard(2, null, null),
+      ],
+    }),
+  );
+  {
+    const row = lastRow(h);
+    assert.equal(itemByIndex(row, 1).withholdReason, 'champion-unknown', '报告先到时先按无身份 withhold');
+    assert.equal(h.pushes.at(-1)!.active, false);
+    assert.deepEqual(h.pushes.at(-1)!.labels, []);
+  }
+
+  await flushAsync(); // 身份解析落地 → 用新表重绘当前这批卡
+  {
+    const ch = h.controller.snapshot().champion;
+    assert.equal(ch.championId, GAREN);
+    const row = lastRow(h);
+    assert.deepEqual(
+      { drawn: itemByIndex(row, 1).drawn, tier: itemByIndex(row, 1).tier, pickRate: itemByIndex(row, 1).pickRate },
+      { drawn: true, tier: 'B', pickRate: 0.05 },
+    );
+    assert.deepEqual(
+      { drawn: itemByIndex(row, 2).drawn, tier: itemByIndex(row, 2).tier, pickRate: itemByIndex(row, 2).pickRate },
+      { drawn: true, tier: 'C', pickRate: 0.03 },
+    );
+    assert.equal(itemByIndex(row, 3).withholdReason, 'card-unrecognized');
+    assert.equal(row.championId, GAREN);
+    assert.equal(h.pushes.at(-1)!.active, true);
+    assert.equal(h.pushes.at(-1)!.labels.length, 2);
+    assertRowMatchesPush(h, row);
+    assert.ok(h.logs.some((l) => l.includes('本局英雄 盖伦')));
+  }
+  await h.controller.stop('test');
 });

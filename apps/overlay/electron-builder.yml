@@ -16,14 +16,20 @@
 #    `data/`、`debug/`（真机截图，含个人信息）带进安装包。
 #
 # 3. **不随包发数据集**（2026-11 用户决策：数据与安装位置解耦，见第 6 条）。
-#    唯一的例外是海克斯名字指纹库 `data/augment-names.json`：它由构建期脚本从
-#    系统字体生成、运行时无法重建，缺了它局内一张强度标签都画不出来
-#    （`extraResources` 里那条带 filter 的就是它，别删）。
-#    ⚠️ 打包前置：那份文件不在仓库里（`data/` 已 gitignore）——
-#    先跑 `pnpm sync`（或 `scripts/render-augment-name-fingerprints.ps1`），
+#    只随包两个 **OCR 模型产物**（不是强度统计，且都是构建期从系统字体生成、运行时
+#    无法重建）：
+#      · 海克斯名字指纹库 `data/augment-names.json`（0.24 MB）—— 缺了局内认不出
+#        海克斯名，一张强度标签都不画；
+#      · 英雄名字指纹 `data/name-fingerprints.json`（~0.1 MB）—— 缺了模板包又没
+#        内嵌 names 时，第一阶段选人全部 `拒绝:名字库为空`。
+#    两份文件都由 `extraResources` 的 filter 明确列出（见下，别删）。
+#    ⚠️ 打包前置：它们不在仓库里（`data/` 已 gitignore）——
+#    先跑 `scripts/render-augment-name-fingerprints.ps1` 与
+#    `scripts/render-name-fingerprints.ps1`（或 `pnpm sync` 取得其余数据供 dev），
 #    否则这条 extraResources 找不到源文件。
 #    主进程启动时会把它拷进用户数据目录（`main/index.ts` 的 ensureAugmentLibrary），
-#    所以**运行时不需要额外配置**。
+#    名字指纹则直接保留在 `resources/data/`，由 `loadNameLibrary` 在模板包缺 names 时
+#    只读回退（`main/index.ts`），**运行时不需要额外配置**。
 #    数据集本体（dataset/rankings/builds/templates）**一律不在包里**：它们在用户
 #    文档目录 `文档\hexbox\data`（见 `main/user-paths.ts` 与
 #    `vision/data-location.ts`），首次运行由托盘「更新数据」下载。
@@ -82,14 +88,22 @@ files:
 #   因此安装包少了 ~6MB；升级/卸载也不会连带删掉数据。
 #   旧版本内置的 `resources\data` 仍被当作**只读回退**识别，升级用户无感。
 extraResources:
-  # 唯一还随包的数据文件：海克斯名字指纹库（0.24 MB）。
-  # 它由 `scripts/render-augment-name-fingerprints.ps1` 在**构建期**从系统字体生成，
-  # 运行时无法重建（不是从上游拉的数据），缺了它 = 局内认不出海克斯名 → 一张强度标签都不画。
-  # 主进程会在启动时把它拷进用户数据目录（`main/index.ts` 的 ensureAugmentLibrary）。
+  # 随包的两个 OCR 模型产物（都不是统计 data；不含 dataset/rankings/builds/templates）：
+  #   · augment-names.json（0.24 MB）：海克斯名字指纹库，由
+  #     `scripts/render-augment-name-fingerprints.ps1` 在**构建期**从系统字体生成。
+  #     缺了它 = 局内认不出海克斯名 → 一张强度标签都不画。
+  #     主进程启动时会把它拷进用户数据目录（`main/index.ts` 的 ensureAugmentLibrary）。
+  #   · name-fingerprints.json（~96 KB）：英雄名字指纹（OCR 阶段 1），由
+  #     `scripts/render-name-fingerprints.ps1` 构建期生成。应用内同步拿不到这份
+  #     构建期产物、全新安装也没有旧模板包可继承 names → 必须随包一份只读副本：
+  #     同步会把它补进模板包（优先保留旧包 names），`loadNameLibrary` 在模板包仍无
+  #     names 时直接回退读 `resources/data/name-fingerprints.json`（离线/同步失败也可用）。
+  #     ⚠️ 它不能只放在 templates.json 里 —— templates.json 不随包，首次同步由应用完成。
   - from: ../../data
     to: data
     filter:
       - augment-names.json
+      - name-fingerprints.json
   # 托盘图标（`scripts/make-tray-icon.py` 生成；随仓库提交）。
   # ⚠️ 必须走 extraResources：`files` 只放 esbuild 产物，而 esbuild **不搬静态资源**
   #    （build.mjs 只 cp 渲染端的 html/css），所以图标不可能出现在 dist/ 里。

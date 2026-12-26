@@ -82,19 +82,20 @@ function topBarBitmap(
 }
 
 /** 两个模板：champion 1 = 亮纹理,champion 2 = 中灰纹理（粗块,同上）。 */
-function twoTemplates(): ReturnType<typeof prepareTemplates> {
-  const mk = (v: number): Uint8Array => {
-    const g = new Uint8Array(24 * 24);
-    for (let y = 0; y < 24; y++) {
-      for (let x = 0; x < 24; x++) {
-        g[y * 24 + x] = (v + (((Math.floor(x / 6) * 3) + Math.floor(y / 6) * 7) % 4) * 50) % 256;
-      }
+function blockGray(v: number): Uint8Array {
+  const g = new Uint8Array(24 * 24);
+  for (let y = 0; y < 24; y++) {
+    for (let x = 0; x < 24; x++) {
+      g[y * 24 + x] = (v + (((Math.floor(x / 6) * 3) + Math.floor(y / 6) * 7) % 4) * 50) % 256;
     }
-    return g;
-  };
+  }
+  return g;
+}
+
+function twoTemplates(): ReturnType<typeof prepareTemplates> {
   return prepareTemplates([
-    { championId: 1, size: 24, gray: mk(150) },
-    { championId: 2, size: 24, gray: mk(90) },
+    { championId: 1, size: 24, gray: blockGray(150) },
+    { championId: 2, size: 24, gray: blockGray(90) },
   ]);
 }
 
@@ -352,4 +353,54 @@ test('detectTopBarCandidates：捕获截屏空间矩形（windowRectToCapture �
   const out = detectTopBarCandidates(bmp, [cap0], twoTemplates());
   assert.equal(out.length, 1);
   assert.equal(out[0]!.championId, 1);
+});
+
+test('detectTopBarCandidates：同英雄的基础/变体同分模板不算竞争（8 对重复模板回归）', () => {
+  // 真实 261 模板包里 60 蜘蛛女皇 / 60060 蜘蛛女皇 两张模板归一化后完全相同。
+  // 旧逻辑拿它们做 margin（差 0 < 0.05），该英雄的顶栏格永远识别不出来。
+  const templates = prepareTemplates([
+    { championId: 60, size: 24, gray: blockGray(150), name: '蜘蛛女皇' },
+    { championId: 60060, size: 24, gray: blockGray(150), name: '蜘蛛女皇' },
+    { championId: 2, size: 24, gray: blockGray(90), name: '黑暗之女' },
+  ]);
+  const bmp = topBarBitmap(1, [{ slot: 0, gray: 150 }]);
+  const out = detectTopBarCandidates(bmp, topBarSlotRects(), templates);
+  assert.equal(out.length, 1);
+  assert.equal(out[0]!.championId, 60);
+});
+
+test('detectTopBarCandidates：不同英雄同图同分仍被拒（宁漏勿错）', () => {
+  const templates = prepareTemplates([
+    { championId: 60, size: 24, gray: blockGray(150), name: '甲' },
+    { championId: 60060, size: 24, gray: blockGray(150), name: '甲' },
+    { championId: 61, size: 24, gray: blockGray(150), name: '乙' },
+  ]);
+  const bmp = topBarBitmap(1, [{ slot: 0, gray: 150 }]);
+  assert.equal(detectTopBarCandidates(bmp, topBarSlotRects(), templates).length, 0);
+});
+
+test('detectTopBarCandidates：缺 name 时按 championId 分组（旧行为不回退成放行）', () => {
+  const templates = prepareTemplates([
+    { championId: 60, size: 24, gray: blockGray(150) },
+    { championId: 60060, size: 24, gray: blockGray(150) },
+  ]);
+  const bmp = topBarBitmap(1, [{ slot: 0, gray: 150 }]);
+  assert.equal(detectTopBarCandidates(bmp, topBarSlotRects(), templates).length, 0);
+});
+
+test('detectTopBarCandidates：同组重复模板不掩盖其他英雄的紧邻分差', () => {
+  const near = blockGray(150);
+  near[0] = (near[0]! + 25) % 256; // 改一个像素：仍高度相似
+  const templates = prepareTemplates([
+    { championId: 60, size: 24, gray: blockGray(150), name: '甲' },
+    { championId: 60060, size: 24, gray: blockGray(150), name: '甲' },
+    { championId: 61, size: 24, gray: near, name: '乙' },
+  ]);
+  const bmp = topBarBitmap(1, [{ slot: 0, gray: 150 }]);
+  // 对照：只有乙的模板时，该格能过 0.80 最低分（被拒是因为 margin 不足，不是分数低）
+  const onlyOther = prepareTemplates([
+    { championId: 61, size: 24, gray: near, name: '乙' },
+  ]);
+  assert.equal(detectTopBarCandidates(bmp, topBarSlotRects(), onlyOther).length, 1);
+  assert.equal(detectTopBarCandidates(bmp, topBarSlotRects(), templates).length, 0);
 });
